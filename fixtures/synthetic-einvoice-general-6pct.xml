@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<EInvoice>
+  <SpecVersion>CN-EINV-XML-V1</SpecVersion>
+  <InvoiceNo>26312000000000006001</InvoiceNo>
+  <Direction>out</Direction>
+  <InvoiceKind>special</InvoiceKind>
+  <IssueDate>2026-02-16</IssueDate>
+  <Currency>CNY</Currency>
+  <Seller>
+    <Name>一般纳税人教学反例公司（独立测试样本）</Name>
+    <TaxId>91000000TEACH0001X1</TaxId>
+  </Seller>
+  <Buyer>
+    <Name>合成教学客户（独立测试样本）</Name>
+    <TaxId>91000000TEACH0002X2</TaxId>
+  </Buyer>
+  <Totals>
+    <AmountExTax>100000.00</AmountExTax>
+    <TaxAmount>6000.00</TaxAmount>
+    <AmountIncTax>106000.00</AmountIncTax>
+  </Totals>
+  <Items>
+    <Item>
+      <Name>*现代服务*技术服务（一般纳税人 6% 教学反例，与小规模主线分套）</Name>
+      <TaxClassCode>3040201990000000000</TaxClassCode>
+      <AmountExTax>100000.00</AmountExTax>
+      <TaxRate>0.06</TaxRate>
+      <TaxAmount>6000.00</TaxAmount>
+      <AmountIncTax>106000.00</AmountIncTax>
+      <TaxTreatment>taxable</TaxTreatment>
+    </Item>
+  </Items>
+</EInvoice>

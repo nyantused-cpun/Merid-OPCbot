@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<EInvoice>
+  <SpecVersion>CN-EINV-XML-V1</SpecVersion>
+  <InvoiceNo>26312000000000001001</InvoiceNo>
+  <Direction>out</Direction>
+  <InvoiceKind>special</InvoiceKind>
+  <IssueDate>2026-02-16</IssueDate>
+  <Currency>CNY</Currency>
+  <Seller>
+    <Name>示例一人科技有限公司（合成演示主体）</Name>
+    <TaxId>91000000DEMO0001X1</TaxId>
+  </Seller>
+  <Buyer>
+    <Name>合成客户甲企业（测试）</Name>
+    <TaxId>91000000DEMO0002X2</TaxId>
+  </Buyer>
+  <Totals>
+    <AmountExTax>50000.00</AmountExTax>
+    <TaxAmount>500.00</TaxAmount>
+    <AmountIncTax>50500.00</AmountIncTax>
+  </Totals>
+  <Items>
+    <Item>
+      <Name>*现代服务*软件咨询服务（一期，放弃免税开 1% 专票合成样本）</Name>
+      <TaxClassCode>3040201990000000000</TaxClassCode>
+      <AmountExTax>50000.00</AmountExTax>
+      <TaxRate>0.01</TaxRate>
+      <TaxAmount>500.00</TaxAmount>
+      <AmountIncTax>50500.00</AmountIncTax>
+      <TaxTreatment>taxable</TaxTreatment>
+    </Item>
+  </Items>
+</EInvoice>

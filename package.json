@@ -1,0 +1,28 @@
+{
+  "name": "merid-opcbot",
+  "version": "0.1.0",
+  "description": "OPC (一人公司) 公开源码极简无头 ERP/CRM 底座与财税/法务/知产三大数字员工 MVP（MITNC-1.1，零运行时依赖，离线可跑）",
+  "license": "LicenseRef-MITNC-1.1",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "bin": {
+    "opcbot": "./dist/src/cli.js"
+  },
+  "exports": {
+    ".": "./dist/src/index.js"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "test": "node --test dist/tests/*.test.js",
+    "test:all": "npm run build && npm test",
+    "demo": "node dist/src/cli.js demo",
+    "mcp": "node dist/src/mcp-stdio.js"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "typescript": "^5.8.3"
+  }
+}
