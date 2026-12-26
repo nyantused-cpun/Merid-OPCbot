@@ -1,0 +1,41 @@
+Merid-OPCbot
+Copyright (c) 2026 Merid-OPCbot Contributors
+
+License Notice
+--------------
+This repository is publicly released under the MIT + No Capture License
+(MITNC-1.1, SPDX-License-Identifier: LicenseRef-MITNC-1.1), a source-available
+license (NOT an OSI-approved open source license). See LICENSE for the full
+verbatim license text.
+
+Upstream License Template Attribution
+-------------------------------------
+The MITNC-1.1 license text in LICENSE is adapted with the project copyright
+notice from the upstream MITNC specification maintained by The Shop
+(https://github.com/the-shop/mitnc).
+
+Government / Enterprise Alternative License Scope
+-------------------------------------------------
+Separate written alternative licensing (e.g., MIT or Apache-2.0) for
+government or enterprise users, if granted by the copyright holders, covers
+ONLY the original first-party components to which the granting copyright
+holders hold full copyright and sublicensing authority (including any
+contributor rights cleared via CLA/assignment). It does NOT change the
+source-available status of the public repository or alter third-party terms.
+
+Runtime and Development Dependencies
+------------------------------------
+- Runtime npm dependencies: NONE (zero third-party runtime packages).
+  Uses Node.js >= 24 built-in modules (`node:sqlite`, `node:crypto`,
+  `node:fs`, `node:path`, `node:readline`, `node:test`).
+  Node.js is distributed under the MIT License (and bundled components under
+  their respective licenses; see Node.js LICENSE).
+- Development-only dependencies (not bundled into runtime execution):
+  - `typescript` (Apache-2.0)
+  - `@types/node` (MIT)
+
+Data & Compliance Notice
+------------------------
+All sample contracts, invoices, company profiles, and tax IDs in `fixtures/`
+and `tests/` are strictly synthetic. Do not commit real tax IDs, bank
+account numbers, contracts, invoices, or credentials to this repository.
