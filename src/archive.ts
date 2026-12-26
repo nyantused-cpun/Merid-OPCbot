@@ -33,7 +33,7 @@ import { formatCentsToYuan } from './money.js';
 import { writeAuditLog } from './ledger.js';
 
 export const ARCHIVE_COMPLIANCE_NOTICE =
-  '已完成结构完整性与防篡改自检；正式执行单套制不留纸质件前，需确保原件来自电子税务局数字账户或经官方查验通道验真；纸质发票单独标注需另存纸质原件。';
+  '已完成结构完整性与防篡改自检（凭证建议保存 30 年，年度财务报告建议永久保存）；本工具不构成官方合规认定。正式执行单套制不留纸质件前，需确保原件来自电子税务局数字账户或经官方查验通道验真；纸质发票单独标注需另存纸质原件。';
 
 export interface FourPropertiesReport {
   archiveId: string;
@@ -121,12 +121,17 @@ export function generateMonthlyArchive(
     )
     .all(monthPrefix) as Array<Record<string, unknown>>;
 
+  // Collect expense batches by BUSINESS DATE month (reimbursed entry date -> reimbursed_at -> created_at)
   const expenseBatches = handle.db
     .prepare(
-      `SELECT id, title, party_id, contract_id, status, expense_category, total_ex_tax_cents, total_tax_cents, total_inc_tax_cents, reimbursed_at, reimbursed_by, erp_entry_id, created_at
-       FROM expense_batches
-       WHERE COALESCE(substr(reimbursed_at, 1, 7), substr(created_at, 1, 7)) = ?
-       ORDER BY created_at`,
+      `SELECT eb.id, eb.title, eb.party_id, eb.contract_id, eb.status, eb.expense_category,
+              eb.total_ex_tax_cents, eb.total_tax_cents, eb.total_inc_tax_cents,
+              eb.reimbursed_at, eb.reimbursed_by, eb.erp_entry_id, eb.created_at,
+              je.entry_date AS business_date
+       FROM expense_batches eb
+       LEFT JOIN journal_entries je ON je.id = eb.erp_entry_id
+       WHERE COALESCE(substr(je.entry_date, 1, 7), substr(eb.reimbursed_at, 1, 7), substr(eb.created_at, 1, 7)) = ?
+       ORDER BY eb.created_at`,
     )
     .all(archiveMonth) as Array<Record<string, unknown>>;
 
@@ -183,7 +188,7 @@ export function generateMonthlyArchive(
   );
 
   for (const d of docs) {
-    if (d.status === 'exception') {
+    if (d.status === 'exception' || (d.exception_reason && d.exception_reason.trim().length > 0)) {
       exceptionDocuments.push(`${d.invoice_no ?? d.id}: ${d.exception_reason ?? '异常'}`);
     }
     if (d.is_paper_invoice === 1n) {
@@ -296,13 +301,22 @@ export function generateMonthlyArchive(
   writeFileSync(vouchersPath, JSON.stringify(vouchersPayload, jsonReplacer, 2), 'utf8');
   ensurePrivateFile(vouchersPath);
 
-  // 4. Audit logs in month
-  const auditLogs = handle.db
+  // 4. Audit logs in month: match system created_at OR any target voucher/batch belonging to this business month!
+  const targetIds = new Set<string>([
+    ...postedEntries.map((e) => String(e.id)),
+    ...expenseBatches.map((b) => String(b.id)),
+    ...docs.map((d) => String(d.id)),
+    ...contracts.map((c) => String(c.id)),
+  ]);
+  const allAuditRows = handle.db
     .prepare(
       `SELECT id, event_type, actor_kind, actor_id, target_type, target_id, detail_json, created_at
-       FROM audit_log WHERE substr(created_at, 1, 7) = ? ORDER BY id`,
+       FROM audit_log ORDER BY id`,
     )
-    .all(archiveMonth) as Array<Record<string, unknown>>;
+    .all() as Array<Record<string, unknown>>;
+  const auditLogs = allAuditRows.filter(
+    (a) => String(a.created_at).slice(0, 7) === archiveMonth || targetIds.has(String(a.target_id)),
+  );
 
   const auditPath = path.join(subAudit, 'human_confirmation_audit.json');
   writeFileSync(auditPath, JSON.stringify(auditLogs, jsonReplacer, 2), 'utf8');

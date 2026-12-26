@@ -425,6 +425,23 @@ export function createDraftEntry(handle: BookHandle, input: CreateDraftInput): D
   const documentId = input.documentId ?? null;
   const reversalOfEntryId = input.reversalOfEntryId ?? null;
 
+  // Validate accounting period & entryDate match BEFORE inserting draft (clear Chinese error!)
+  const periodRow = handle.db
+    .prepare(`SELECT period, start_date, end_date, closed FROM accounting_periods WHERE period = ?`)
+    .get(input.period) as
+    | { period: string; start_date: string; end_date: string; closed: bigint }
+    | undefined;
+  if (periodRow) {
+    if (periodRow.closed === 1n) {
+      throw new Error(`会计期「${input.period}」已封存锁定，无法再新建草稿`);
+    }
+    if (input.entryDate < periodRow.start_date || input.entryDate > periodRow.end_date) {
+      throw new Error(
+        `日期 ${input.entryDate} 不在会计期「${input.period}」（${periodRow.start_date} 至 ${periodRow.end_date}）内`,
+      );
+    }
+  }
+
   const contentHash = computeEntryContentHash({
     period: input.period,
     entryDate: input.entryDate,
@@ -725,6 +742,11 @@ export function voidDraftEntryHuman(
          FROM journal_lines WHERE entry_id = ?`,
       )
       .get(row.id) as { debit_sum: bigint; line_count: bigint };
+
+    // Unbind any unposted draft expense_batches.erp_entry_id reference so FK never blocks voiding!
+    handle.db
+      .prepare(`UPDATE expense_batches SET erp_entry_id = NULL WHERE erp_entry_id = ? AND status = 'draft'`)
+      .run(row.id);
 
     handle.db.prepare(`DELETE FROM journal_lines WHERE entry_id = ?`).run(row.id);
     handle.db.prepare(`DELETE FROM journal_entries WHERE id = ? AND status = 'draft'`).run(row.id);

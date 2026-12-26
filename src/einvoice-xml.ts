@@ -881,7 +881,7 @@ export function ingestEInvoiceByImportId(
              id, book_id, contract_id, milestone_id, doc_type, dedup_namespace, dedup_key,
              raw_format, verification_status, usage_confirm_status, status, exception_reason,
              content_hash, parsed_json, created_at
-           ) VALUES (?, ?, ?, ?, 'einvoice_out', 'parse_exception', ?, 'xml', 'unverified', 'not_confirmed', 'exception', ?, ?, '{}', ?)`,
+           ) VALUES (?, ?, ?, ?, 'expense_receipt', 'parse_exception', ?, 'xml', 'unverified', 'not_confirmed', 'exception', ?, ?, '{}', ?)`,
         )
         .run(docId, handle.bookId, params.contractId ?? null, params.milestoneId ?? null, `${imp.id}:${imp.sha256}`, reason, imp.sha256, now);
 
@@ -952,20 +952,91 @@ export function ingestEInvoiceByImportId(
     // Cross-channel hard dedup: match invoice number across ALL doc_types (blocks XML + paper double entry!)
     const existing = handle.db
       .prepare(
-        `SELECT id, doc_type, content_hash, status FROM documents
+        `SELECT id, doc_type, content_hash, status, raw_format, is_paper_invoice, total_inc_tax_cents
+         FROM documents
          WHERE dedup_namespace = 'cn_einvoice_no' AND dedup_key = ?
          LIMIT 1`,
       )
       .get(parsed.invoiceNo) as
-      | { id: string; doc_type: string; content_hash: string; status: 'ingested' | 'matched' | 'exception' }
+      | {
+          id: string;
+          doc_type: string;
+          content_hash: string;
+          status: 'ingested' | 'matched' | 'exception';
+          raw_format: string;
+          is_paper_invoice: bigint;
+          total_inc_tax_cents: bigint | null;
+        }
       | undefined;
 
     if (existing) {
-      if (existing.doc_type !== effectiveDocType || existing.content_hash !== contentHash) {
-        const reason = `同票号 ${parsed.invoiceNo} 出现不同内容（金额/税额/明细冲突），禁止自动合并或覆盖，已转入人工复核队列`;
+      // Safe XML original attachment when upgrading a manually entered paper invoice with identical invoiceNo & total!
+      if (
+        existing.raw_format === 'manual' &&
+        existing.is_paper_invoice === 1n &&
+        existing.total_inc_tax_cents === parsed.totalIncTaxCents
+      ) {
+        const artifactRel = path.posix.join('artifacts', `${existing.id}_${imp.sha256.slice(0, 12)}.xml`);
+        const dst = resolveSafeSubpath(handle.dataDir, artifactRel);
+        if (!existsSync(dst)) {
+          copyFileSync(filePath, dst);
+          ensurePrivateFile(dst);
+        }
         handle.db
-          .prepare(`UPDATE documents SET status = 'exception', exception_reason = ? WHERE id = ?`)
-          .run(reason, existing.id);
+          .prepare(
+            `INSERT OR IGNORE INTO document_artifacts (id, document_id, format, original_filename, stored_rel_path, sha256, byte_size, created_at)
+             VALUES (?, ?, 'xml', ?, ?, ?, ?, ?)`,
+          )
+          .run(`art_${randomUUID().slice(0, 10)}`, existing.id, imp.original_filename, artifactRel, imp.sha256, Number(imp.byte_size), now);
+        handle.db.prepare(`UPDATE controlled_imports SET status = 'processed' WHERE id = ?`).run(imp.id);
+        return {
+          documentId: existing.id,
+          invoiceNo: parsed.invoiceNo,
+          status: existing.status === 'exception' ? 'exception' : 'ingested',
+          mergedArtifact: true,
+          exceptionReason: null,
+          titleMismatch: false,
+          titleMismatchReason: null,
+          verificationStatus: 'unverified',
+          usageConfirmStatus: 'not_confirmed',
+          notice: '已将数电票 XML 原件安全挂接至同票号同金额的已有纸票记录，未重复建票。',
+        };
+      }
+
+      if (existing.doc_type !== effectiveDocType || existing.content_hash !== contentHash) {
+        // NEVER corrupt an existing valid / matched invoice! Store conflict as a separate exception row.
+        const reason = `同票号 ${parsed.invoiceNo} 出现不同内容（金额/税额/明细冲突），已保留原记录未覆盖，本次冲突票据已单独隔离至异常队列`;
+        const excDocId = `doc_exc_${randomUUID().slice(0, 10)}`;
+        const artifactRel = path.posix.join('artifacts', `${excDocId}_conflict.xml`);
+        copyFileSync(filePath, resolveSafeSubpath(handle.dataDir, artifactRel));
+        ensurePrivateFile(resolveSafeSubpath(handle.dataDir, artifactRel));
+        handle.db
+          .prepare(
+            `INSERT INTO documents (
+               id, book_id, contract_id, milestone_id, doc_type, dedup_namespace, dedup_key,
+               invoice_no, raw_format, verification_status, usage_confirm_status, status, exception_reason,
+               content_hash, parsed_json, seller_name, buyer_name, created_at
+             ) VALUES (?, ?, ?, ?, 'expense_receipt', 'conflict_exception', ?, ?, 'xml', 'unverified', 'not_confirmed', 'exception', ?, ?, '{}', ?, ?, ?)`,
+          )
+          .run(
+            excDocId,
+            handle.bookId,
+            params.contractId ?? null,
+            params.milestoneId ?? null,
+            `${imp.id}:${imp.sha256}`,
+            parsed.invoiceNo,
+            reason,
+            imp.sha256,
+            parsed.sellerName,
+            parsed.buyerName,
+            now,
+          );
+        handle.db
+          .prepare(
+            `INSERT INTO document_artifacts (id, document_id, format, original_filename, stored_rel_path, sha256, byte_size, created_at)
+             VALUES (?, ?, 'xml', ?, ?, ?, ?, ?)`,
+          )
+          .run(`art_${randomUUID().slice(0, 10)}`, excDocId, imp.original_filename, artifactRel, imp.sha256, Number(imp.byte_size), now);
         handle.db
           .prepare(`UPDATE controlled_imports SET status = 'exception', exception_reason = ? WHERE id = ?`)
           .run(reason, imp.id);
@@ -974,11 +1045,11 @@ export function ingestEInvoiceByImportId(
           actorKind: params.actorKind ?? 'human',
           actorId: params.actorId ?? 'local_operator',
           targetType: 'document',
-          targetId: existing.id,
-          detail: { importId: imp.id, invoiceNo: parsed.invoiceNo },
+          targetId: excDocId,
+          detail: { importId: imp.id, invoiceNo: parsed.invoiceNo, preservedDocumentId: existing.id },
         });
         return {
-          documentId: existing.id,
+          documentId: excDocId,
           invoiceNo: parsed.invoiceNo,
           status: 'exception',
           mergedArtifact: false,
@@ -1016,7 +1087,7 @@ export function ingestEInvoiceByImportId(
         titleMismatchReason: null,
         verificationStatus: 'unverified',
         usageConfirmStatus: 'not_confirmed',
-        notice: '同票号同内容重复导入，已合并原件记录，不重复建票或入账。',
+        notice: '已去重跳过：同票号同内容重复导入，已保留原记录并合并原件。',
       };
     }
 

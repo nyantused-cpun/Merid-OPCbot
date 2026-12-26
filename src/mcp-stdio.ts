@@ -48,6 +48,7 @@ import {
   type TraceModuleName,
 } from './traces.js';
 import { ingestEInvoiceByImportId } from './einvoice-xml.js';
+import { scanWhitelistedInboxDir } from './mail-intake.js';
 import {
   generateSoftCopyrightChecklist,
   generateTrademarkChecklist,
@@ -266,6 +267,18 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         milestone_id: { type: 'string' },
       },
       required: ['import_id'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'expense_scan_inbox_dir',
+    module: 'expense',
+    description: '安全扫描用户在「公司档案」或 CLI 配置的唯一白名单收票文件夹（仅允许其内部相对子目录，严禁绝对路径或 .. / 符号链接越界）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        sub_dir: { type: 'string', description: '可选：白名单收票目录内的相对子目录名' },
+      },
       additionalProperties: false,
     },
   },
@@ -740,6 +753,11 @@ export function handleMcpToolCall(
         actorKind: 'mcp_tool',
         actorId: 'mcp_stdio',
       });
+    }
+    case 'expense_scan_inbox_dir': {
+      assertAllowedKeys(args, ['sub_dir'], name);
+      const subDir = optionalString(args, 'sub_dir');
+      return scanWhitelistedInboxDir(handle, subDir);
     }
     case 'expense_create_batch_draft': {
       assertAllowedKeys(args, ['title', 'document_ids', 'party_id', 'contract_id', 'expense_category', 'note', 'trace_id', 'user_prompt', 'ai_understanding'], name);
