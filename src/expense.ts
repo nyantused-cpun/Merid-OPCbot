@@ -43,6 +43,12 @@ export interface InvoiceListItem {
   status: 'ingested' | 'matched' | 'exception';
   exceptionReason: string | null;
   verificationStatus: string;
+  verifyState: string;
+  verifyChannel: string | null;
+  verifyBy: string | null;
+  verifyAt: string | null;
+  verifyNote: string | null;
+  verifyReceiptHash: string | null;
   usageConfirmStatus: string;
   titleMismatch: boolean;
   titleMismatchReason: string | null;
@@ -90,6 +96,12 @@ export function listInvoices(handle: BookHandle): InvoiceListItem[] {
     status: String(r.status) as InvoiceListItem['status'],
     exceptionReason: (r.exception_reason as string | null) ?? null,
     verificationStatus: String(r.verification_status),
+    verifyState: String(r.verify_state ?? 'unverified'),
+    verifyChannel: (r.verify_channel as string | null) ?? null,
+    verifyBy: (r.verify_by as string | null) ?? null,
+    verifyAt: (r.verify_at as string | null) ?? null,
+    verifyNote: (r.verify_note as string | null) ?? null,
+    verifyReceiptHash: (r.verify_receipt_hash as string | null) ?? null,
     usageConfirmStatus: String(r.usage_confirm_status),
     titleMismatch: (r.title_mismatch as bigint | null) === 1n,
     titleMismatchReason: (r.title_mismatch_reason as string | null) ?? null,
@@ -344,6 +356,7 @@ export function createExpenseBatchDraft(
       status: string;
       invoice_no: string | null;
       doc_type: string;
+      verify_state: string;
       total_ex_tax_cents: bigint;
       total_tax_cents: bigint;
       total_inc_tax_cents: bigint;
@@ -354,6 +367,7 @@ export function createExpenseBatchDraft(
       const d = handle.db
         .prepare(
           `SELECT id, status, exception_reason, dedup_namespace, invoice_no, doc_type,
+                  COALESCE(verify_state, 'unverified') AS verify_state,
                   COALESCE(total_ex_tax_cents, 0) AS total_ex_tax_cents,
                   COALESCE(total_tax_cents, 0) AS total_tax_cents,
                   COALESCE(total_inc_tax_cents, 0) AS total_inc_tax_cents,
@@ -368,6 +382,7 @@ export function createExpenseBatchDraft(
             dedup_namespace: string;
             invoice_no: string | null;
             doc_type: string;
+            verify_state: string;
             total_ex_tax_cents: bigint;
             total_tax_cents: bigint;
             total_inc_tax_cents: bigint;
@@ -382,6 +397,10 @@ export function createExpenseBatchDraft(
         d.dedup_namespace === 'conflict_exception'
       ) {
         throw new Error(`异常/坏票隔离拦截：${d.invoice_no ?? d.id} 处于异常队列，物理禁止打包或报销入账`);
+      }
+      if (d.verify_state === 'cancelled' || d.verify_state === 'red_flushed') {
+        const label = d.verify_state === 'cancelled' ? '已作废' : '已红冲';
+        throw new Error(`作废/红冲硬阻断：发票 ${d.invoice_no ?? d.id} 已被标记为「${label}」，禁止勾选进入费用包报销或记账`);
       }
       if (d.doc_type !== 'einvoice_in' && d.doc_type !== 'expense_receipt') {
         throw new Error(`票据类型 ${d.doc_type}（${d.invoice_no ?? d.id}）不允许作为报销费用加入费用包（仅允许进项票与费用票，禁含销项票与红字票）`);
@@ -520,6 +539,19 @@ function reimburseExpenseBatchCore(
       .get(batch.id) as { id: string; invoice_no: string | null } | undefined;
     if (excHit) {
       throw new Error(`异常票据 ${excHit.invoice_no ?? excHit.id} 物理禁止报销入账`);
+    }
+
+    const blockedInv = handle.db
+      .prepare(
+        `SELECT d.id, d.invoice_no, d.verify_state FROM expense_batch_items ebi
+         JOIN documents d ON d.id = ebi.document_id
+         WHERE ebi.batch_id = ? AND COALESCE(d.verify_state, 'unverified') IN ('cancelled', 'red_flushed')
+         LIMIT 1`,
+      )
+      .get(batch.id) as { id: string; invoice_no: string | null; verify_state: string } | undefined;
+    if (blockedInv) {
+      const label = blockedInv.verify_state === 'cancelled' ? '已作废' : '已红冲';
+      throw new Error(`作废/红冲硬阻断：费用包内发票 ${blockedInv.invoice_no ?? blockedInv.id} 已被标记为「${label}」，禁止报销或记账`);
     }
 
     const mismatchCnt = Number(
