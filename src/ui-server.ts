@@ -349,14 +349,30 @@ function buildBootstrapPayload(handle: BookHandle) {
   const postedEntries = postedRows.map((r) => {
     const detail = getJournalEntryDetail(handle, r.id);
     const postedMeta = handle.db
-      .prepare(`SELECT posted_by, posted_at FROM journal_entries WHERE id = ?`)
-      .get(r.id) as { posted_by: string | null; posted_at: string | null };
+      .prepare(`SELECT posted_by, posted_at, source_type FROM journal_entries WHERE id = ?`)
+      .get(r.id) as { posted_by: string | null; posted_at: string | null; source_type: string };
     const cleanDesc = detail.description.replace(/（待老板确认）/g, '').trim();
+    const displayTitle = cleanDesc
+      .replace(/\[[a-z0-9_]+\]\s*/gi, '')
+      .replace(/[（(]\s*(?:exp|doc|je|ms|ctr|pty|arc)_[a-z0-9_-]+\s*[)）]/gi, '')
+      .replace(/\s+je_[a-z0-9_-]+/gi, '')
+      .replace(/\s{2,}/g, ' ')
+      .trim();
+    let debitSumCents = 0;
+    for (const l of detail.lines) {
+      if (l.direction === '借') debitSumCents += Math.round(Number(l.amountYuan) * 100);
+    }
     const isReversal = Boolean(r.reversal_of_entry_id);
     const isWithdrawn = isReversal || reversedOriginalIds.has(r.id);
+    const isExpense = postedMeta.source_type === 'expense_batch';
+    const isReceipt = postedMeta.source_type === 'bank_receipt';
     return {
       ...detail,
       description: cleanDesc,
+      displayTitle: displayTitle || cleanDesc,
+      totalYuan: (debitSumCents / 100).toFixed(2),
+      amountTone: isWithdrawn ? 'muted' : (isReceipt ? 'in' : (isExpense ? 'out' : 'neutral')),
+      sourceType: postedMeta.source_type,
       reversalOfEntryId: r.reversal_of_entry_id,
       withdrawn: isWithdrawn,
       postedBy: postedMeta.posted_by,

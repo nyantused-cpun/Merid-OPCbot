@@ -393,12 +393,10 @@ function computeEntryContentHash(input: {
 }
 
 /**
- * Creates a draft journal entry.
- * Idempotent by (source_type, source_id, source_event):
- *   - same key + same content_hash -> returns existing entry (idempotentReplay = true)
- *   - same key + different content_hash -> throws IdempotencyConflictError
+ * Transaction-local core of draft journal entry creation (caller MUST hold `BEGIN IMMEDIATE`).
+ * Reused by single-transaction workflows such as 1-click expense reimburse + post.
  */
-export function createDraftEntry(handle: BookHandle, input: CreateDraftInput): DraftResult {
+export function createDraftEntryInTransaction(handle: BookHandle, input: CreateDraftInput): DraftResult {
   if (!input.sourceType.trim() || !input.sourceId.trim() || !input.sourceEvent.trim()) {
     throw new Error('sourceType, sourceId, and sourceEvent must all be non-empty');
   }
@@ -458,102 +456,110 @@ export function createDraftEntry(handle: BookHandle, input: CreateDraftInput): D
     })),
   });
 
-  return withWriteTransaction(handle.db, () => {
-    const existing = handle.db
-      .prepare(
-        `SELECT id, status, draft_version, content_hash
-         FROM journal_entries
-         WHERE source_type = ? AND source_id = ? AND source_event = ?`,
-      )
-      .get(input.sourceType, input.sourceId, input.sourceEvent) as
-      | { id: string; status: 'draft' | 'posted'; draft_version: bigint; content_hash: string }
-      | undefined;
+  const existing = handle.db
+    .prepare(
+      `SELECT id, status, draft_version, content_hash
+       FROM journal_entries
+       WHERE source_type = ? AND source_id = ? AND source_event = ?`,
+    )
+    .get(input.sourceType, input.sourceId, input.sourceEvent) as
+    | { id: string; status: 'draft' | 'posted'; draft_version: bigint; content_hash: string }
+    | undefined;
 
-    if (existing) {
-      if (existing.content_hash !== contentHash) {
-        throw new IdempotencyConflictError(
-          `idempotency conflict for (${input.sourceType}, ${input.sourceId}, ${input.sourceEvent}): same source key with different payload; manual review required`,
-        );
-      }
-      const lines = handle.db
-        .prepare(`SELECT id FROM journal_lines WHERE entry_id = ? ORDER BY line_no`)
-        .all(existing.id) as Array<{ id: string }>;
-      return {
-        entryId: existing.id,
-        status: existing.status,
-        draftVersion: existing.draft_version,
-        lineIds: lines.map((r) => r.id),
-        idempotentReplay: true,
-      };
+  if (existing) {
+    if (existing.content_hash !== contentHash) {
+      throw new IdempotencyConflictError(
+        `idempotency conflict for (${input.sourceType}, ${input.sourceId}, ${input.sourceEvent}): same source key with different payload; manual review required`,
+      );
     }
-
-    const entryId = `je_${randomUUID().slice(0, 12)}`;
-    const now = new Date().toISOString();
-    handle.db
-      .prepare(
-        `INSERT INTO journal_entries (
-           id, book_id, period, entry_date, description, status, draft_version, content_hash,
-           source_type, source_id, source_event, party_id, contract_id, milestone_id, document_id,
-           currency, reversal_of_entry_id, reversal_reason, created_at
-         ) VALUES (?, ?, ?, ?, ?, 'draft', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        entryId,
-        handle.bookId,
-        input.period,
-        input.entryDate,
-        input.description,
-        contentHash,
-        input.sourceType,
-        input.sourceId,
-        input.sourceEvent,
-        partyId,
-        contractId,
-        milestoneId,
-        documentId,
-        currency,
-        reversalOfEntryId,
-        input.reversalReason ?? null,
-        now,
-      );
-
-    const insertLine = handle.db.prepare(
-      `INSERT INTO journal_lines (id, entry_id, line_no, account_code, party_id, currency, amount_cents, memo)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    const lineIds: string[] = [];
-    input.lines.forEach((l, idx) => {
-      const lineId = `jl_${randomUUID().slice(0, 12)}`;
-      insertLine.run(
-        lineId,
-        entryId,
-        idx + 1,
-        l.accountCode,
-        l.partyId ?? partyId,
-        currency,
-        l.amountCents,
-        l.memo ?? null,
-      );
-      lineIds.push(lineId);
-    });
-
-    writeAuditLog(handle, {
-      eventType: 'journal_draft_created',
-      actorKind: input.actorKind ?? 'system',
-      actorId: input.actorId ?? 'system',
-      targetType: 'journal_entry',
-      targetId: entryId,
-      detail: { period: input.period, sourceType: input.sourceType, sourceEvent: input.sourceEvent },
-    });
-
+    const lines = handle.db
+      .prepare(`SELECT id FROM journal_lines WHERE entry_id = ? ORDER BY line_no`)
+      .all(existing.id) as Array<{ id: string }>;
     return {
-      entryId,
-      status: 'draft',
-      draftVersion: 1n,
-      lineIds,
-      idempotentReplay: false,
+      entryId: existing.id,
+      status: existing.status,
+      draftVersion: existing.draft_version,
+      lineIds: lines.map((r) => r.id),
+      idempotentReplay: true,
     };
+  }
+
+  const entryId = `je_${randomUUID().slice(0, 12)}`;
+  const now = new Date().toISOString();
+  handle.db
+    .prepare(
+      `INSERT INTO journal_entries (
+         id, book_id, period, entry_date, description, status, draft_version, content_hash,
+         source_type, source_id, source_event, party_id, contract_id, milestone_id, document_id,
+         currency, reversal_of_entry_id, reversal_reason, created_at
+       ) VALUES (?, ?, ?, ?, ?, 'draft', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      entryId,
+      handle.bookId,
+      input.period,
+      input.entryDate,
+      input.description,
+      contentHash,
+      input.sourceType,
+      input.sourceId,
+      input.sourceEvent,
+      partyId,
+      contractId,
+      milestoneId,
+      documentId,
+      currency,
+      reversalOfEntryId,
+      input.reversalReason ?? null,
+      now,
+    );
+
+  const insertLine = handle.db.prepare(
+    `INSERT INTO journal_lines (id, entry_id, line_no, account_code, party_id, currency, amount_cents, memo)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const lineIds: string[] = [];
+  input.lines.forEach((l, idx) => {
+    const lineId = `jl_${randomUUID().slice(0, 12)}`;
+    insertLine.run(
+      lineId,
+      entryId,
+      idx + 1,
+      l.accountCode,
+      l.partyId ?? partyId,
+      currency,
+      l.amountCents,
+      l.memo ?? null,
+    );
+    lineIds.push(lineId);
   });
+
+  writeAuditLog(handle, {
+    eventType: 'journal_draft_created',
+    actorKind: input.actorKind ?? 'system',
+    actorId: input.actorId ?? 'system',
+    targetType: 'journal_entry',
+    targetId: entryId,
+    detail: { period: input.period, sourceType: input.sourceType, sourceEvent: input.sourceEvent },
+  });
+
+  return {
+    entryId,
+    status: 'draft',
+    draftVersion: 1n,
+    lineIds,
+    idempotentReplay: false,
+  };
+}
+
+/**
+ * Creates a draft journal entry.
+ * Idempotent by (source_type, source_id, source_event):
+ *   - same key + same content_hash -> returns existing entry (idempotentReplay = true)
+ *   - same key + different content_hash -> throws IdempotencyConflictError
+ */
+export function createDraftEntry(handle: BookHandle, input: CreateDraftInput): DraftResult {
+  return withWriteTransaction(handle.db, () => createDraftEntryInTransaction(handle, input));
 }
 
 /**
@@ -743,9 +749,9 @@ export function voidDraftEntryHuman(
       )
       .get(row.id) as { debit_sum: bigint; line_count: bigint };
 
-    // Unbind any unposted draft expense_batches.erp_entry_id reference so FK never blocks voiding!
+    // Unbind any unposted draft expense_batches.erp_entry_id reference (including legacy two-step 'reimbursed' batches!)
     handle.db
-      .prepare(`UPDATE expense_batches SET erp_entry_id = NULL WHERE erp_entry_id = ? AND status = 'draft'`)
+      .prepare(`UPDATE expense_batches SET erp_entry_id = NULL WHERE erp_entry_id = ? AND status IN ('draft', 'reimbursed')`)
       .run(row.id);
 
     handle.db.prepare(`DELETE FROM journal_lines WHERE entry_id = ?`).run(row.id);
