@@ -423,6 +423,19 @@ export function createDraftEntryInTransaction(handle: BookHandle, input: CreateD
   const documentId = input.documentId ?? null;
   const reversalOfEntryId = input.reversalOfEntryId ?? null;
 
+  // Hard block referencing cancelled/red_flushed invoices on new (non-reversal) journal drafts
+  if (documentId && !reversalOfEntryId) {
+    const docRow = handle.db
+      .prepare(`SELECT invoice_no, COALESCE(verify_state, 'unverified') AS verify_state FROM documents WHERE id = ?`)
+      .get(documentId) as { invoice_no: string | null; verify_state: string } | undefined;
+    if (docRow && (docRow.verify_state === 'cancelled' || docRow.verify_state === 'red_flushed')) {
+      const label = docRow.verify_state === 'cancelled' ? '已作废' : '已红冲';
+      throw new Error(
+        `作废/红冲硬阻断：发票 ${docRow.invoice_no ?? documentId} 已被标记为「${label}」，禁止新建引用该票据的记账草稿`,
+      );
+    }
+  }
+
   // Validate accounting period & entryDate match BEFORE inserting draft (clear Chinese error!)
   const periodRow = handle.db
     .prepare(`SELECT period, start_date, end_date, closed FROM accounting_periods WHERE period = ?`)

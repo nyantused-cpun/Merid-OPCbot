@@ -501,6 +501,34 @@ BEGIN
   SELECT RAISE(ABORT, 'ai_trace_changes is append-only');
 END;
 
+-- === V2.2: APPEND-ONLY INVOICE VERIFICATION RECEIPTS (NO CREDENTIALS STORED!) ===
+
+CREATE TABLE IF NOT EXISTS invoice_verification_receipts (
+  id TEXT PRIMARY KEY,
+  book_id TEXT NOT NULL,
+  document_id TEXT NOT NULL REFERENCES documents(id),
+  invoice_no TEXT,
+  channel TEXT NOT NULL CHECK(channel IN ('manual_official', 'tencent_cloud', 'aliyun_market')),
+  state TEXT NOT NULL CHECK(state IN ('valid', 'cancelled', 'red_flushed', 'mismatch', 'error')),
+  verified_by TEXT NOT NULL,
+  verified_at TEXT NOT NULL,
+  summary TEXT NOT NULL,
+  receipt_sha256 TEXT NOT NULL,
+  created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TRIGGER IF NOT EXISTS trg_verify_receipt_no_update
+BEFORE UPDATE ON invoice_verification_receipts
+BEGIN
+  SELECT RAISE(ABORT, 'invoice_verification_receipts is append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_verify_receipt_no_delete
+BEFORE DELETE ON invoice_verification_receipts
+BEGIN
+  SELECT RAISE(ABORT, 'invoice_verification_receipts is append-only');
+END;
+
 -- === DATABASE-LEVEL IMMUTABILITY & INTEGRITY TRIGGERS ===
 
 -- 1. Forbid direct insert of posted journal entries (must start as draft).
@@ -868,6 +896,12 @@ function migrateSchemaV2(db: DatabaseSync): void {
   ensureColumn(db, 'documents', 'title_mismatch', `INTEGER NOT NULL DEFAULT 0`);
   ensureColumn(db, 'documents', 'title_mismatch_reason', `TEXT`);
   ensureColumn(db, 'documents', 'expense_category', `TEXT`);
+  ensureColumn(db, 'documents', 'verify_state', `TEXT NOT NULL DEFAULT 'unverified'`);
+  ensureColumn(db, 'documents', 'verify_channel', `TEXT`);
+  ensureColumn(db, 'documents', 'verify_by', `TEXT`);
+  ensureColumn(db, 'documents', 'verify_at', `TEXT`);
+  ensureColumn(db, 'documents', 'verify_note', `TEXT`);
+  ensureColumn(db, 'documents', 'verify_receipt_hash', `TEXT`);
 
   // Update schema_version marker if older
   const verRow = db

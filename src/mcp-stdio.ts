@@ -586,8 +586,30 @@ export function handleMcpToolCall(
 ): unknown {
   const args = requireObject(rawArgs ?? {}, 'arguments');
 
-  // Hard defense-in-depth rejection of forbidden privilege/path parameters on EVERY tool
-  for (const forbidden of ['confirmed_by', 'confirmedBy', 'file_path', 'filePath', 'repo_path', 'repoPath']) {
+  // Hard defense-in-depth rejection of forbidden privilege/path/credential parameters on EVERY tool
+  for (const forbidden of [
+    'confirmed_by',
+    'confirmedBy',
+    'file_path',
+    'filePath',
+    'repo_path',
+    'repoPath',
+    'verifier_credentials',
+    'secret_id',
+    'secretId',
+    'secret_key',
+    'secretKey',
+    'tencentSecretId',
+    'tencentSecretKey',
+    'aliyunAppCode',
+    'tencent_secret_id',
+    'tencent_secret_key',
+    'aliyun_app_code',
+    'app_code',
+    'appCode',
+    'verification_status',
+    'verify_state',
+  ]) {
     if (forbidden in args) {
       throw new Error(`forbidden parameter "${forbidden}" rejected by MCP isolation boundary`);
     }

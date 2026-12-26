@@ -4,6 +4,7 @@ export * from './ledger.js';
 export * from './crm.js';
 export * from './contracts.js';
 export * from './expense.js';
+export * from './invoice-verifier.js';
 export * from './mail-intake.js';
 export * from './archive.js';
 export * from './traces.js';

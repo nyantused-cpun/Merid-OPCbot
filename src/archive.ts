@@ -45,6 +45,10 @@ export interface FourPropertiesReport {
     ok: boolean;
     checkedFiles: number;
     failedFiles: string[];
+    verificationLevel: 'verified_full' | 'hash_only' | 'verification_failed';
+    verifiedElectronicCount: number;
+    unverifiedElectronicCount: number;
+    failedVerificationInvoices: string[];
     detail: string;
   };
   integrity: {
@@ -74,6 +78,7 @@ export interface FourPropertiesReport {
     paperInvoices: number;
     postedVouchers: number;
     auditLogs: number;
+    verificationReceipts: number;
   };
   complianceNotice: string;
 }
@@ -150,7 +155,10 @@ export function generateMonthlyArchive(
     .prepare(
       `SELECT id, doc_type, invoice_no, invoice_kind, issue_date, seller_name, buyer_name,
               total_ex_tax_cents, total_tax_cents, total_inc_tax_cents, raw_format,
-              verification_status, usage_confirm_status, status, is_paper_invoice, exception_reason
+              verification_status,
+              COALESCE(verify_state, 'unverified') AS verify_state,
+              verify_channel, verify_by, verify_at, verify_receipt_hash,
+              usage_confirm_status, status, is_paper_invoice, exception_reason
        FROM documents
        WHERE COALESCE(issue_date, substr(created_at, 1, 10)) LIKE ?
        ORDER BY created_at`,
@@ -168,6 +176,11 @@ export function generateMonthlyArchive(
     total_inc_tax_cents: bigint | null;
     raw_format: string;
     verification_status: string;
+    verify_state: string;
+    verify_channel: string | null;
+    verify_by: string | null;
+    verify_at: string | null;
+    verify_receipt_hash: string | null;
     usage_confirm_status: string;
     status: string;
     is_paper_invoice: bigint;
@@ -257,6 +270,19 @@ export function generateMonthlyArchive(
   );
   ensurePrivateFile(docsIndexPath);
 
+  // 2b. Sanitized verification receipts (zero API keys/secrets!)
+  const docIdSet = new Set(docs.map((d) => d.id));
+  const allReceipts = handle.db
+    .prepare(
+      `SELECT id, document_id, invoice_no, channel, state, verified_by, verified_at, summary, receipt_sha256, created_at
+       FROM invoice_verification_receipts ORDER BY verified_at, id`,
+    )
+    .all() as Array<Record<string, unknown>>;
+  const monthReceipts = allReceipts.filter((r) => docIdSet.has(String(r.document_id)));
+  const receiptsPath = path.join(subXml, 'verification_receipts.json');
+  writeFileSync(receiptsPath, JSON.stringify(monthReceipts, jsonReplacer, 2), 'utf8');
+  ensurePrivateFile(receiptsPath);
+
   // 3. Accounting vouchers in month (posted vs unposted drafts)
   const postedEntries = handle.db
     .prepare(
@@ -335,6 +361,7 @@ export function generateMonthlyArchive(
   for (const [rel, abs, cat] of [
     ['01_business_docs/business_documents.json', bizDocsPath, 'business_docs'],
     ['02_einvoice_xml/documents_index.json', docsIndexPath, 'einvoice_index'],
+    ['02_einvoice_xml/verification_receipts.json', receiptsPath, 'verification_receipts'],
     ['03_accounting_vouchers/posted_vouchers.json', vouchersPath, 'vouchers'],
     ['04_audit_logs/human_confirmation_audit.json', auditPath, 'audit_logs'],
   ] as const) {
@@ -352,10 +379,56 @@ export function generateMonthlyArchive(
     });
   }
 
-  const authenticityOk = failedHashes.length === 0;
+  // Graded Authenticity evaluation across electronic invoices of the month
+  const electronicDocs = docs.filter(
+    (d) =>
+      (d.doc_type === 'einvoice_in' || d.doc_type === 'einvoice_out' || d.doc_type === 'einvoice_red') &&
+      d.is_paper_invoice !== 1n &&
+      d.status !== 'exception' &&
+      !(d.exception_reason && d.exception_reason.trim().length > 0),
+  );
+  const failedVerificationInvoices: string[] = [];
+  let verifiedElectronicCount = 0;
+  let unverifiedElectronicCount = 0;
+  for (const d of electronicDocs) {
+    if (d.verify_state === 'valid') {
+      verifiedElectronicCount += 1;
+    } else if (d.verify_state === 'cancelled' || d.verify_state === 'red_flushed' || d.verify_state === 'mismatch') {
+      const reasonCn =
+        d.verify_state === 'cancelled' ? '已作废' : d.verify_state === 'red_flushed' ? '已红冲' : '票面不符';
+      failedVerificationInvoices.push(`${d.invoice_no ?? d.id}(${reasonCn})`);
+    } else {
+      unverifiedElectronicCount += 1;
+    }
+  }
+
+  let verificationLevel: FourPropertiesReport['authenticity']['verificationLevel'];
+  let authenticityDetail: string;
+  if (failedHashes.length > 0 || failedVerificationInvoices.length > 0) {
+    verificationLevel = 'verification_failed';
+    const parts: string[] = [];
+    if (failedHashes.length > 0) {
+      parts.push(`哈希核验失败 ${failedHashes.length} 项：${failedHashes.join(', ')}`);
+    }
+    if (failedVerificationInvoices.length > 0) {
+      parts.push(`来源验真异常 ${failedVerificationInvoices.length} 张：${failedVerificationInvoices.join(', ')}`);
+    }
+    authenticityDetail = parts.join('；');
+  } else if (unverifiedElectronicCount > 0) {
+    verificationLevel = 'hash_only';
+    authenticityDetail = `仅完成本地 SHA-256 防篡改自检，尚有 ${unverifiedElectronicCount} 张未做来源验真（建议配置云查验或官网核对后再执行单套制归档）`;
+  } else if (electronicDocs.length > 0) {
+    verificationLevel = 'verified_full';
+    authenticityDetail = `通过（已完成来源查验 + SHA-256 防篡改校验，共 ${verifiedElectronicCount} 张电子票与 ${manifestFiles.length} 个归档文件）`;
+  } else {
+    verificationLevel = 'hash_only';
+    authenticityDetail = `本月无入账电子发票；已核验全部 ${manifestFiles.length} 个归档文件 SHA-256 哈希一致`;
+  }
+
+  const authenticityOk = failedHashes.length === 0 && failedVerificationInvoices.length === 0;
   const integrityOk = missingXmlDocuments.length === 0 && draftEntries.length === 0;
   const usabilityOk = unreadableFiles.length === 0;
-  const securityOk = exceptionDocuments.length === 0;
+  const securityOk = exceptionDocuments.length === 0 && failedVerificationInvoices.length === 0;
 
   const report: FourPropertiesReport = {
     archiveId,
@@ -367,9 +440,11 @@ export function generateMonthlyArchive(
       ok: authenticityOk,
       checkedFiles: manifestFiles.length,
       failedFiles: failedHashes,
-      detail: authenticityOk
-        ? `已核验全部 ${manifestFiles.length} 个归档文件 SHA-256 哈希一致`
-        : `哈希核验失败 ${failedHashes.length} 项：${failedHashes.join(', ')}`,
+      verificationLevel,
+      verifiedElectronicCount,
+      unverifiedElectronicCount,
+      failedVerificationInvoices,
+      detail: authenticityDetail,
     },
     integrity: {
       ok: integrityOk,
@@ -402,6 +477,7 @@ export function generateMonthlyArchive(
       paperInvoices: paperInvoiceIds.length,
       postedVouchers: postedEntries.length,
       auditLogs: auditLogs.length,
+      verificationReceipts: monthReceipts.length,
     },
     complianceNotice: ARCHIVE_COMPLIANCE_NOTICE,
   };
@@ -420,7 +496,13 @@ export function generateMonthlyArchive(
 
 | 维度 | 状态 | 核验说明 |
 | --- | :---: | --- |
-| 真实性（Authenticity） | ${report.authenticity.ok ? '✅ 通过' : '⚠️ 异常'} | ${report.authenticity.detail} |
+| 真实性（Authenticity） | ${
+    report.authenticity.verificationLevel === 'verified_full'
+      ? '✅ 通过（已验真）'
+      : report.authenticity.verificationLevel === 'hash_only'
+        ? '🟡 仅本地自检'
+        : '⚠️ 异常'
+  } | ${report.authenticity.detail} |
 | 完整性（Integrity） | ${report.integrity.ok ? '✅ 通过' : '⚠️ 待补齐'} | ${report.integrity.detail} |
 | 可用性（Usability） | ${report.usability.ok ? '✅ 通过' : '⚠️ 异常'} | ${report.usability.detail} |
 | 安全性（Security） | ${report.security.ok ? '✅ 通过' : '⚠️ 待处理'} | ${report.security.detail} |
@@ -428,7 +510,7 @@ export function generateMonthlyArchive(
 ## 归档清单统计
 
 - 业务单据：合同 ${report.counts.contracts} 份，费用包 ${report.counts.expenseBatches} 个
-- 票据原件：登记票据 ${report.counts.documents} 张（其中数电票原始 XML ${report.counts.xmlOriginals} 份，纸质发票 ${report.counts.paperInvoices} 张）
+- 票据原件：登记票据 ${report.counts.documents} 张（其中数电票原始 XML ${report.counts.xmlOriginals} 份，纸质发票 ${report.counts.paperInvoices} 张；已纳入脱敏验真回执 ${report.counts.verificationReceipts} 条）
 - 记账凭证：已过账 ${report.counts.postedVouchers} 张（未过账草稿 ${draftEntries.length} 张）
 - 审计日志：${report.counts.auditLogs} 条（含人工确认记录）
 
