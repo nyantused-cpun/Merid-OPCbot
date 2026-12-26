@@ -451,6 +451,56 @@ BEGIN
   SELECT RAISE(ABORT, 'reimbursed expense batch status cannot be reverted');
 END;
 
+-- === V2.1: APPEND-ONLY HUMAN-AI UNDERSTANDING TRACE ===
+-- Keeps user_prompt, ai_understanding, and linked per-module changes locally (never logged to console/audit_log).
+
+CREATE TABLE IF NOT EXISTS ai_interaction_traces (
+  id TEXT PRIMARY KEY,
+  book_id TEXT NOT NULL,
+  source_agent TEXT NOT NULL,
+  user_prompt TEXT NOT NULL,
+  ai_understanding TEXT NOT NULL,
+  created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS ai_trace_changes (
+  id TEXT PRIMARY KEY,
+  trace_id TEXT NOT NULL REFERENCES ai_interaction_traces(id),
+  book_id TEXT NOT NULL,
+  module_name TEXT NOT NULL CHECK(module_name IN ('CRM', '合同', '发票池', 'ERP')),
+  target_type TEXT NOT NULL,
+  target_id TEXT NOT NULL,
+  action_label TEXT NOT NULL,
+  before_value TEXT,
+  after_value TEXT,
+  status TEXT NOT NULL CHECK(status IN ('已写入', '待老板确认')),
+  created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TRIGGER IF NOT EXISTS trg_trace_no_update
+BEFORE UPDATE ON ai_interaction_traces
+BEGIN
+  SELECT RAISE(ABORT, 'ai_interaction_traces is append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_trace_no_delete
+BEFORE DELETE ON ai_interaction_traces
+BEGIN
+  SELECT RAISE(ABORT, 'ai_interaction_traces is append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_trace_change_no_update
+BEFORE UPDATE ON ai_trace_changes
+BEGIN
+  SELECT RAISE(ABORT, 'ai_trace_changes is append-only');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_trace_change_no_delete
+BEFORE DELETE ON ai_trace_changes
+BEGIN
+  SELECT RAISE(ABORT, 'ai_trace_changes is append-only');
+END;
+
 -- === DATABASE-LEVEL IMMUTABILITY & INTEGRITY TRIGGERS ===
 
 -- 1. Forbid direct insert of posted journal entries (must start as draft).

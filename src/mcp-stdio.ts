@@ -39,6 +39,14 @@ import {
 } from './crm.js';
 import { createContractWithMilestones, listContracts } from './contracts.js';
 import { createExpenseBatchDraft, listInvoices } from './expense.js';
+import {
+  appendTraceChange,
+  listInteractionTraces,
+  recordInteractionTrace,
+  type TraceChangeInput,
+  type TraceChangeStatus,
+  type TraceModuleName,
+} from './traces.js';
 import { ingestEInvoiceByImportId } from './einvoice-xml.js';
 import {
   generateSoftCopyrightChecklist,
@@ -51,8 +59,8 @@ import { assessGeneralTaxpayerThreshold, type FilingCycle, type TransactionScope
 import { parseYuanToCents } from './money.js';
 import { exportLocalHandoverPack } from './export.js';
 
-export type McpModuleName = 'crm' | 'contract' | 'expense' | 'erp';
-export const ALL_MCP_MODULES: readonly McpModuleName[] = ['crm', 'contract', 'expense', 'erp'];
+export type McpModuleName = 'crm' | 'contract' | 'expense' | 'erp' | 'trace';
+export const ALL_MCP_MODULES: readonly McpModuleName[] = ['crm', 'contract', 'expense', 'erp', 'trace'];
 
 export interface McpToolDefinition {
   name: string;
@@ -90,6 +98,9 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         contact_email: { type: 'string' },
         invoice_title: { type: 'string' },
         notes: { type: 'string' },
+        trace_id: { type: 'string' },
+        user_prompt: { type: 'string' },
+        ai_understanding: { type: 'string' },
       },
       required: ['name'],
       additionalProperties: false,
@@ -112,6 +123,9 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         },
         value: { type: 'string' },
         reason: { type: 'string' },
+        trace_id: { type: 'string' },
+        user_prompt: { type: 'string' },
+        ai_understanding: { type: 'string' },
       },
       required: ['party_id', 'field_name', 'value'],
       additionalProperties: false,
@@ -163,6 +177,9 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         contract_amount_yuan: { type: 'string' },
         raw_text: { type: 'string' },
         notes: { type: 'string' },
+        trace_id: { type: 'string' },
+        user_prompt: { type: 'string' },
+        ai_understanding: { type: 'string' },
       },
       required: ['party_id', 'title', 'contract_amount_yuan'],
       additionalProperties: false,
@@ -177,6 +194,9 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       properties: {
         contract_id: { type: 'string' },
         contract_text: { type: 'string' },
+        trace_id: { type: 'string' },
+        user_prompt: { type: 'string' },
+        ai_understanding: { type: 'string' },
       },
       required: ['contract_id', 'contract_text'],
       additionalProperties: false,
@@ -191,6 +211,9 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       properties: {
         contract_id: { type: 'string' },
         contract_text: { type: 'string' },
+        trace_id: { type: 'string' },
+        user_prompt: { type: 'string' },
+        ai_understanding: { type: 'string' },
       },
       required: ['contract_id', 'contract_text'],
       additionalProperties: false,
@@ -244,6 +267,9 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         contract_id: { type: 'string' },
         expense_category: { type: 'string' },
         note: { type: 'string' },
+        trace_id: { type: 'string' },
+        user_prompt: { type: 'string' },
+        ai_understanding: { type: 'string' },
       },
       required: ['title', 'document_ids'],
       additionalProperties: false,
@@ -334,6 +360,9 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
             additionalProperties: false,
           },
         },
+        trace_id: { type: 'string' },
+        user_prompt: { type: 'string' },
+        ai_understanding: { type: 'string' },
       },
       required: ['period', 'entry_date', 'description', 'source_type', 'source_id', 'source_event', 'lines'],
       additionalProperties: false,
@@ -369,6 +398,52 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
       type: 'object',
       properties: {
         out_dir_name: { type: 'string' },
+      },
+      additionalProperties: false,
+    },
+  },
+
+  // === Trace (Human-AI Understanding Comparison) module ===
+  {
+    name: 'trace_record_interaction',
+    module: 'trace',
+    description: '追加一条「用户原话 → AI 理解 → 各模块改动明细」人机理解对照轨迹（仅本机存储、零外发）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        source_agent: { type: 'string' },
+        user_prompt: { type: 'string' },
+        ai_understanding: { type: 'string' },
+        module_changes: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              module_name: { type: 'string', enum: ['CRM', '合同', '发票池', 'ERP'] },
+              target_type: { type: 'string' },
+              target_id: { type: 'string' },
+              action_label: { type: 'string' },
+              before_value: { type: 'string' },
+              after_value: { type: 'string' },
+              status: { type: 'string', enum: ['已写入', '待老板确认'] },
+            },
+            required: ['module_name', 'target_type', 'target_id', 'action_label', 'status'],
+            additionalProperties: false,
+          },
+        },
+      },
+      required: ['user_prompt', 'ai_understanding'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'trace_list_interactions',
+    module: 'trace',
+    description: '只读查询近期人机理解对照轨迹（用于回溯核对理解偏差）。',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        limit: { type: 'number' },
       },
       additionalProperties: false,
     },
@@ -505,12 +580,13 @@ export function handleMcpToolCall(
     case 'crm_create_customer_draft': {
       assertAllowedKeys(
         args,
-        ['name', 'aliases', 'tax_id', 'taxpayer_type', 'stage', 'contact_name', 'contact_phone', 'contact_email', 'invoice_title', 'notes'],
+        ['name', 'aliases', 'tax_id', 'taxpayer_type', 'stage', 'contact_name', 'contact_phone', 'contact_email', 'invoice_title', 'notes', 'trace_id', 'user_prompt', 'ai_understanding'],
         name,
       );
       const aliases = optionalStringArray(args, 'aliases');
+      const custName = requireString(args, 'name');
       const id = createCustomer(handle, {
-        name: requireString(args, 'name'),
+        name: custName,
         ...(aliases ? { aliases } : {}),
         taxId: optionalString(args, 'tax_id') ?? null,
         taxpayerType: (optionalString(args, 'taxpayer_type') as 'small_scale' | 'general' | 'unknown') ?? 'unknown',
@@ -522,18 +598,30 @@ export function handleMcpToolCall(
         notes: optionalString(args, 'notes') ?? null,
         source: 'ai',
       });
-      return { partyId: id, source: 'ai', notice: '已创建客户草稿（source=ai），可在本地活表查看与人工确权锁定。' };
+      const tid = maybeLinkTrace(handle, args, {
+        moduleName: 'CRM', targetType: 'party', targetId: id,
+        actionLabel: '新建客户档案', beforeValue: null, afterValue: custName, status: '已写入',
+      });
+      return { partyId: id, source: 'ai', ...(tid ? { traceId: tid } : {}), notice: '已创建客户草稿（source=ai），可在本地活表查看与人工确权锁定。' };
     }
     case 'crm_update_customer_field': {
-      assertAllowedKeys(args, ['party_id', 'field_name', 'value', 'reason'], name);
+      assertAllowedKeys(args, ['party_id', 'field_name', 'value', 'reason', 'trace_id', 'user_prompt', 'ai_understanding'], name);
       const reason = optionalString(args, 'reason');
-      return updateCustomerField(handle, {
+      const out = updateCustomerField(handle, {
         partyId: requireString(args, 'party_id'),
         fieldName: requireString(args, 'field_name') as LockablePartyField,
         value: requireString(args, 'value', true),
         source: 'ai',
         ...(reason ? { reason } : {}),
       });
+      const tid = maybeLinkTrace(handle, args, {
+        moduleName: 'CRM', targetType: 'party', targetId: out.partyId,
+        actionLabel: `提议更新客户字段 ${out.fieldName}`,
+        beforeValue: out.currentValue,
+        afterValue: out.proposedValue,
+        status: out.relation === 'conflict' ? '待老板确认' : '已写入',
+      });
+      return { ...out, ...(tid ? { traceId: tid } : {}) };
     }
     case 'crm_add_timeline_note': {
       assertAllowedKeys(args, ['party_id', 'summary'], name);
@@ -552,33 +640,53 @@ export function handleMcpToolCall(
       assertAllowedKeys(args, [], name);
       return listContracts(handle);
     case 'contract_create_draft': {
-      assertAllowedKeys(args, ['party_id', 'title', 'contract_no', 'contract_amount_yuan', 'raw_text', 'notes'], name);
+      assertAllowedKeys(args, ['party_id', 'title', 'contract_no', 'contract_amount_yuan', 'raw_text', 'notes', 'trace_id', 'user_prompt', 'ai_understanding'], name);
       const contractNo = optionalString(args, 'contract_no');
       const rawText = optionalString(args, 'raw_text');
       const notes = optionalString(args, 'notes');
+      const title = requireString(args, 'title');
+      const amtYuan = requireString(args, 'contract_amount_yuan');
       const id = createContractWithMilestones(handle, {
         partyId: requireString(args, 'party_id'),
-        title: requireString(args, 'title'),
+        title,
         ...(contractNo ? { contractNo } : {}),
-        contractAmountCents: parseYuanToCents(requireString(args, 'contract_amount_yuan')),
+        contractAmountCents: parseYuanToCents(amtYuan),
         status: 'draft',
         ...(rawText ? { rawText } : {}),
         ...(notes ? { notes } : {}),
       });
-      return { contractId: id, status: 'draft' };
+      const tid = maybeLinkTrace(handle, args, {
+        moduleName: '合同', targetType: 'contract', targetId: id,
+        actionLabel: '新建合同草稿', beforeValue: null, afterValue: `${title}（¥${amtYuan}）`, status: '待老板确认',
+      });
+      return { contractId: id, status: 'draft', ...(tid ? { traceId: tid } : {}) };
     }
-    case 'legal_review_contract':
-      assertAllowedKeys(args, ['contract_id', 'contract_text'], name);
-      return legalReviewContract(handle, {
-        contractId: requireString(args, 'contract_id'),
+    case 'legal_review_contract': {
+      assertAllowedKeys(args, ['contract_id', 'contract_text', 'trace_id', 'user_prompt', 'ai_understanding'], name);
+      const cid = requireString(args, 'contract_id');
+      const out = legalReviewContract(handle, {
+        contractId: cid,
         contractText: requireString(args, 'contract_text', true),
       });
-    case 'ip_check_contract_background_ip':
-      assertAllowedKeys(args, ['contract_id', 'contract_text'], name);
-      return ipCheckContractBackgroundIp(handle, {
-        contractId: requireString(args, 'contract_id'),
+      const tid = maybeLinkTrace(handle, args, {
+        moduleName: '合同', targetType: 'contract', targetId: cid,
+        actionLabel: '法务风险自查', beforeValue: null, afterValue: `发现 ${out.findings.length} 处提醒（${out.status}）`, status: '已写入',
+      });
+      return { ...out, ...(tid ? { traceId: tid } : {}) };
+    }
+    case 'ip_check_contract_background_ip': {
+      assertAllowedKeys(args, ['contract_id', 'contract_text', 'trace_id', 'user_prompt', 'ai_understanding'], name);
+      const cid = requireString(args, 'contract_id');
+      const out = ipCheckContractBackgroundIp(handle, {
+        contractId: cid,
         contractText: requireString(args, 'contract_text', true),
       });
+      const tid = maybeLinkTrace(handle, args, {
+        moduleName: '合同', targetType: 'contract', targetId: cid,
+        actionLabel: '知产背景 IP 自查', beforeValue: null, afterValue: `发现 ${out.findings.length} 处提醒（${out.status}）`, status: '已写入',
+      });
+      return { ...out, ...(tid ? { traceId: tid } : {}) };
+    }
     case 'ip_get_checklists':
       assertAllowedKeys(args, ['business_description'], name);
       return {
@@ -602,28 +710,36 @@ export function handleMcpToolCall(
       });
     }
     case 'expense_create_batch_draft': {
-      assertAllowedKeys(args, ['title', 'document_ids', 'party_id', 'contract_id', 'expense_category', 'note'], name);
+      assertAllowedKeys(args, ['title', 'document_ids', 'party_id', 'contract_id', 'expense_category', 'note', 'trace_id', 'user_prompt', 'ai_understanding'], name);
       const docIds = requireArray(args, 'document_ids').map((x, i) => {
         if (typeof x !== 'string') throw new Error(`document_ids[${i}] must be a string`);
         return x;
       });
+      const title = requireString(args, 'title');
       const partyId = optionalString(args, 'party_id') ?? null;
       const contractId = optionalString(args, 'contract_id') ?? null;
       const expenseCategory = optionalString(args, 'expense_category');
       const note = optionalString(args, 'note');
+      const created = createExpenseBatchDraft(handle, {
+        title,
+        documentIds: docIds,
+        partyId,
+        contractId,
+        ...(expenseCategory ? { expenseCategory } : {}),
+        ...(note ? { note } : {}),
+        actorKind: 'mcp_tool',
+        actorId: 'mcp_stdio',
+      });
+      const tid = maybeLinkTrace(handle, args, {
+        moduleName: '发票池', targetType: 'expense_batch', targetId: created.batchId,
+        actionLabel: '打包待报销费用包', beforeValue: `${docIds.length} 张未归属发票`,
+        afterValue: `${title}（¥${created.totalIncTaxYuan}）`, status: '待老板确认',
+      });
       return {
-        ...createExpenseBatchDraft(handle, {
-          title: requireString(args, 'title'),
-          documentIds: docIds,
-          partyId,
-          contractId,
-          ...(expenseCategory ? { expenseCategory } : {}),
-          ...(note ? { note } : {}),
-          actorKind: 'mcp_tool',
-          actorId: 'mcp_stdio',
-        }),
+        ...created,
+        ...(tid ? { traceId: tid } : {}),
         status: 'draft',
-        notice: '费用包草稿已生成；须由用户在本地网页人工点击「标记已报销」，AI 无权报销或过账。',
+        notice: '费用包草稿已生成；须由用户在本地网页人工点击「确认算公司支出」，AI 无权报销或过账。',
       };
     }
 
@@ -704,14 +820,16 @@ export function handleMcpToolCall(
         [
           'period', 'entry_date', 'description', 'source_type', 'source_id', 'source_event',
           'party_id', 'contract_id', 'milestone_id', 'document_id', 'lines',
+          'trace_id', 'user_prompt', 'ai_understanding',
         ],
         name,
       );
       const rawLines = requireArray(args, 'lines');
+      const desc = requireString(args, 'description');
       const res = createDraftEntry(handle, {
         period: requireString(args, 'period'),
         entryDate: requireString(args, 'entry_date'),
-        description: requireString(args, 'description'),
+        description: desc,
         sourceType: requireString(args, 'source_type'),
         sourceId: requireString(args, 'source_id'),
         sourceEvent: requireString(args, 'source_event'),
@@ -732,13 +850,18 @@ export function handleMcpToolCall(
         actorKind: 'mcp_tool',
         actorId: 'mcp_stdio',
       });
+      const tid = maybeLinkTrace(handle, args, {
+        moduleName: 'ERP', targetType: 'journal_entry', targetId: res.entryId,
+        actionLabel: '新建待确认记账单', beforeValue: null, afterValue: desc, status: '待老板确认',
+      });
       return {
         entryId: res.entryId,
         status: res.status,
         draftVersion: res.draftVersion.toString(),
         lineIds: res.lineIds,
         idempotentReplay: res.idempotentReplay,
-        notice: '草稿已创建；AI/MCP 无权过账，须由用户在本地网页或 CLI 人工入口核对草稿版本后确认过账。',
+        ...(tid ? { traceId: tid } : {}),
+        notice: '草稿已创建；AI/MCP 无权过账，须由用户在本地网页或 CLI 人工入口核对后确认记账。',
       };
     }
     case 'ledger_get_summary': {
@@ -754,9 +877,59 @@ export function handleMcpToolCall(
       const outDirName = optionalString(args, 'out_dir_name');
       return exportLocalHandoverPack(handle, outDirName !== undefined ? { outDirName } : undefined);
     }
+    case 'trace_record_interaction': {
+      assertAllowedKeys(args, ['source_agent', 'user_prompt', 'ai_understanding', 'module_changes'], name);
+      const rawChanges = args.module_changes === undefined ? [] : requireArray(args, 'module_changes');
+      const moduleChanges: TraceChangeInput[] = rawChanges.map((c, idx) => {
+        const o = requireObject(c, `module_changes[${idx}]`);
+        assertAllowedKeys(
+          o,
+          ['module_name', 'target_type', 'target_id', 'action_label', 'before_value', 'after_value', 'status'],
+          `module_changes[${idx}]`,
+        );
+        return {
+          moduleName: requireEnum(o, 'module_name', ['CRM', '合同', '发票池', 'ERP'] as const) as TraceModuleName,
+          targetType: requireString(o, 'target_type'),
+          targetId: requireString(o, 'target_id'),
+          actionLabel: requireString(o, 'action_label'),
+          beforeValue: optionalString(o, 'before_value') ?? null,
+          afterValue: optionalString(o, 'after_value') ?? null,
+          status: requireEnum(o, 'status', ['已写入', '待老板确认'] as const) as TraceChangeStatus,
+        };
+      });
+      const sourceAgent = optionalString(args, 'source_agent');
+      return recordInteractionTrace(handle, {
+        ...(sourceAgent ? { sourceAgent } : {}),
+        userPrompt: requireString(args, 'user_prompt'),
+        aiUnderstanding: requireString(args, 'ai_understanding'),
+        moduleChanges,
+      });
+    }
+    case 'trace_list_interactions': {
+      assertAllowedKeys(args, ['limit'], name);
+      const limit = typeof args.limit === 'number' && Number.isFinite(args.limit) ? Math.trunc(args.limit) : 50;
+      return { traces: listInteractionTraces(handle, { limit }) };
+    }
     default:
       throw new Error(`unknown or forbidden MCP tool: ${name}`);
   }
+}
+
+function maybeLinkTrace(
+  handle: BookHandle,
+  args: Record<string, unknown>,
+  change: TraceChangeInput,
+): string | null {
+  const traceId = optionalString(args, 'trace_id');
+  const userPrompt = optionalString(args, 'user_prompt');
+  const aiUnderstanding = optionalString(args, 'ai_understanding');
+  return appendTraceChange(handle, {
+    ...(traceId ? { traceId } : {}),
+    ...(userPrompt ? { userPrompt } : {}),
+    ...(aiUnderstanding ? { aiUnderstanding } : {}),
+    sourceAgent: 'mcp_stdio',
+    change,
+  });
 }
 
 export function startMcpStdioServer(dataDir: string, modules?: Iterable<McpModuleName>): void {

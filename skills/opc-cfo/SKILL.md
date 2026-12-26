@@ -14,6 +14,12 @@ description: 一人公司（OPC）财税与费控数字员工。通过 Merid-OPC
 - **2026 小规模税务估算**：调用 `tax_advise_invoice`（`tax_period` 格式：季度 `YYYY-Qn` / 月度 `YYYY-MM`）、`tax_check_5m_threshold`。
 - **草稿凭证**：调用 `ledger_create_draft`（仅创建 `draft`）或 `export_handover_pack`（本地导出）。
 
+## 每次改动必留「人机理解对照轨迹」（硬要求）
+
+每次替老板新建客户、改字段、生成费用包草稿或生成记账草稿时，**必须**同步记录一条理解轨迹：
+- 调用 `trace_record_interaction`（或直接在写草稿工具里传入 `trace_id` / `user_prompt` + `ai_understanding`）；
+- 用大白话复述「老板原话 → 我理解成什么 → 在 CRM / 合同 / 发票池 / ERP 分别建/改了哪条记录、当前是已写入还是待老板确认」，方便老板随时在本地活表「AI 理解轨迹」里回溯核对并一键导出 `.md` / `.csv`。
+
 ## 不可突破红线
 
 1. **严禁替用户点击网页「人工确认」按钮**：绝对禁止使用任何浏览器自动化 / Playwright / Puppeteer / Computer Use 工具去点击本地活表网页（`http://127.0.0.1:3721`）上的「确认过账」「核销」「标记已报销」「作废草稿」「关账」「冲正」按钮。

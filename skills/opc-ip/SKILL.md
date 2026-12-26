@@ -12,6 +12,10 @@ description: 一人公司（OPC）知识产权与背景 IP 自查助手。通过
 - 调用 `ip_check_contract_background_ip` 扫描合同背景 IP 与开源许可证冲突风险。
 - 调用 `ip_get_checklists` 获取软著登记与商标核对自查清单。
 
+## 每次自查必留「人机理解对照轨迹」（硬要求）
+
+每次帮老板做背景 IP 扫描或生成软著/商标自查清单时，**必须**调用 `trace_record_interaction`（或在 `ip_check_contract_background_ip` 中传入 `trace_id` / `user_prompt` + `ai_understanding`），记录「老板原话 → 我的理解 → 标记了哪条风险记录」，方便老板在本地活表「AI 理解轨迹」随时回溯。
+
 ## 不可突破红线
 
 1. **严禁自动删注释/拼页/填假行**：软著交存须遵守《计算机软件著作权登记办法》法定要求（前后各连续 30 页等），如需保密请走法定例外交存。

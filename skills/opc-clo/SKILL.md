@@ -12,6 +12,10 @@ description: 一人公司（OPC）法务自查助手。通过 Merid-OPCbot stdio
 - 调用 `contract_list` 查看台账、`contract_create_draft` 建立合同草稿（仅 `draft`）、`legal_review_contract` 执行原文风险定位与未覆盖说明。
 - 如同时涉及客户沟通梳理，可调用 `crm_add_timeline_note`（`source=ai`）或 `crm_update_customer_field`（尊重人工字段锁）。
 
+## 每次审查/建草稿必留「人机理解对照轨迹」（硬要求）
+
+每次帮老板建合同草稿、跑法务自查或补客户沟通纪要时，**必须**调用 `trace_record_interaction`（或在对应工具中传入 `trace_id` / `user_prompt` + `ai_understanding`），清晰记录「老板原话 → 我理解的审查需求 → 在合同/CRM 模块留下的风险提示与草稿」，方便老板随时在本地活表「AI 理解轨迹」回溯。
+
 ## 不可突破红线
 
 1. **绝不打绿灯**：即便 0 条命中，也只能标记 `manual_review_required`，严禁宣称“合同安全/可放心签”。

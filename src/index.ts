@@ -6,6 +6,7 @@ export * from './contracts.js';
 export * from './expense.js';
 export * from './mail-intake.js';
 export * from './archive.js';
+export * from './traces.js';
 export * from './tax-cn-2026.js';
 export * from './einvoice-xml.js';
 export * from './agents.js';

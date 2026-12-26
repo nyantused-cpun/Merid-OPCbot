@@ -34,6 +34,7 @@ import { parseWhitelistedEInvoiceXml } from '../src/einvoice-xml.js';
 import { scanLocalMailFolder } from '../src/mail-intake.js';
 import { ARCHIVE_COMPLIANCE_NOTICE, generateMonthlyArchive } from '../src/archive.js';
 import { buildExcelCompatibleCsv, buildMarkdownSummary } from '../src/export.js';
+import { buildTracesCsv, buildTracesMarkdown, listInteractionTraces, recordInteractionTrace } from '../src/traces.js';
 import { ipCheckContractBackgroundIp, legalReviewContract } from '../src/agents.js';
 import {
   getToolsForModules,
@@ -464,6 +465,82 @@ describe('SYZ-541 Full Edition: CRM, Contracts, Expense Pool, Archive, Security 
       assert.ok(Array.isArray(bootJson.pendingAllocations));
     } finally {
       await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('records append-only human-AI understanding traces, links MCP draft writes, prevents mutation, and exports formula-safe CSV/MD', () => {
+    const { dir, book } = makeTempBook();
+    try {
+      const p1 = createCustomer(book, { name: '星澜数智工作室', source: 'human' });
+      const trace = recordInteractionTrace(book, {
+        sourceAgent: 'opc-cfo',
+        userPrompt: '=星澜数智到账 2 万，昨天打车 120 算他们项目里',
+        aiUnderstanding: '登记收到星澜数智 ¥20,000.00 并归集打车费 ¥120.00 到该项目待老板确认',
+        moduleChanges: [
+          {
+            moduleName: 'CRM',
+            targetType: 'party',
+            targetId: p1,
+            actionLabel: '定位客户',
+            beforeValue: null,
+            afterValue: '星澜数智工作室',
+            status: '已写入',
+          },
+        ],
+      });
+
+      // DB append-only triggers must block UPDATE / DELETE on both trace tables
+      assert.throws(
+        () => book.db.prepare(`UPDATE ai_interaction_traces SET ai_understanding = 'tampered' WHERE id = ?`).run(trace.id),
+        /append-only/,
+      );
+      assert.throws(
+        () => book.db.prepare(`DELETE FROM ai_interaction_traces WHERE id = ?`).run(trace.id),
+        /append-only/,
+      );
+      assert.throws(
+        () => book.db.prepare(`DELETE FROM ai_trace_changes WHERE trace_id = ?`).run(trace.id),
+        /append-only/,
+      );
+
+      // MCP write tool with trace_id automatically appends linked module change!
+      const draftRes = handleMcpToolCall(book, 'ledger_create_draft', {
+        period: '2026-Q1',
+        entry_date: '2026-02-20',
+        description: '收到星澜数智 2 万',
+        source_type: 'manual_test',
+        source_id: 'trc_test_01',
+        source_event: 'receipt',
+        party_id: p1,
+        lines: [
+          { account_code: '1002', amount_yuan_signed: '20000.00' },
+          { account_code: '1122', amount_yuan_signed: '-20000.00' },
+        ],
+        trace_id: trace.id,
+      }) as { entryId: string; traceId: string };
+      assert.equal(draftRes.traceId, trace.id);
+
+      const loaded = listInteractionTraces(book);
+      assert.equal(loaded.length, 1);
+      assert.equal(loaded[0]!.moduleChanges.length, 2);
+      assert.equal(loaded[0]!.moduleChanges[1]!.moduleName, 'ERP');
+      assert.equal(loaded[0]!.moduleChanges[1]!.status, '待老板确认');
+
+      // audit_log MUST NOT leak raw user_prompt!
+      const logs = book.db.prepare(`SELECT detail_json FROM audit_log WHERE event_type = 'ai_trace_recorded'`).all() as Array<{ detail_json: string }>;
+      assert.equal(logs.length, 1);
+      assert.equal(logs[0]!.detail_json.includes('打车 120'), false);
+
+      // Formula-safe CSV & Markdown exports
+      const csv = buildTracesCsv(book);
+      assert.equal(csv.startsWith('\uFEFF'), true);
+      assert.match(csv, /'=星澜数智到账/);
+      const md = buildTracesMarkdown(book);
+      assert.match(md, /AI 人机理解对照轨迹报告/);
+      assert.match(md, /星澜数智到账 2 万/);
+    } finally {
+      book.close();
       rmSync(dir, { recursive: true, force: true });
     }
   });
