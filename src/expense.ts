@@ -30,6 +30,7 @@ import {
 export interface InvoiceListItem {
   id: string;
   docType: string;
+  dedupNamespace: string;
   invoiceNo: string | null;
   invoiceKind: string | null;
   issueDate: string | null;
@@ -76,6 +77,7 @@ export function listInvoices(handle: BookHandle): InvoiceListItem[] {
   return rows.map((r) => ({
     id: String(r.id),
     docType: String(r.doc_type),
+    dedupNamespace: String(r.dedup_namespace ?? ''),
     invoiceNo: (r.invoice_no as string | null) ?? null,
     invoiceKind: (r.invoice_kind as string | null) ?? null,
     issueDate: (r.issue_date as string | null) ?? null,
@@ -350,17 +352,35 @@ export function createExpenseBatchDraft(
     for (const docId of uniqueIds) {
       const d = handle.db
         .prepare(
-          `SELECT id, status, invoice_no, doc_type,
+          `SELECT id, status, exception_reason, dedup_namespace, invoice_no, doc_type,
                   COALESCE(total_ex_tax_cents, 0) AS total_ex_tax_cents,
                   COALESCE(total_tax_cents, 0) AS total_tax_cents,
                   COALESCE(total_inc_tax_cents, 0) AS total_inc_tax_cents,
                   COALESCE(title_mismatch, 0) AS title_mismatch
            FROM documents WHERE id = ?`,
         )
-        .get(docId) as (typeof docs)[number] | undefined;
-      if (!d) throw new Error(`invoice document not found: ${docId}`);
-      if (d.status === 'exception') {
-        throw new Error(`发票 ${d.invoice_no ?? d.id} 处于异常队列，禁止加入费用包`);
+        .get(docId) as
+        | {
+            id: string;
+            status: string;
+            exception_reason: string | null;
+            dedup_namespace: string;
+            invoice_no: string | null;
+            doc_type: string;
+            total_ex_tax_cents: bigint;
+            total_tax_cents: bigint;
+            total_inc_tax_cents: bigint;
+            title_mismatch: bigint;
+          }
+        | undefined;
+      if (!d) throw new Error(`发票记录不存在：${docId}`);
+      if (
+        d.status === 'exception' ||
+        (d.exception_reason && d.exception_reason.trim().length > 0) ||
+        d.dedup_namespace === 'parse_exception' ||
+        d.dedup_namespace === 'conflict_exception'
+      ) {
+        throw new Error(`异常/坏票隔离拦截：${d.invoice_no ?? d.id} 处于异常队列，物理禁止打包或报销入账`);
       }
       if (d.doc_type !== 'einvoice_in' && d.doc_type !== 'expense_receipt') {
         throw new Error(`票据类型 ${d.doc_type}（${d.invoice_no ?? d.id}）不允许作为报销费用加入费用包（仅允许进项票与费用票，禁含销项票与红字票）`);
@@ -552,7 +572,9 @@ export function reimburseExpenseBatchHuman(
     handle.db
       .prepare(
         `UPDATE documents SET status = 'matched'
-         WHERE id IN (SELECT document_id FROM expense_batch_items WHERE batch_id = ?)`,
+         WHERE id IN (SELECT document_id FROM expense_batch_items WHERE batch_id = ?)
+           AND status != 'exception'
+           AND (exception_reason IS NULL OR trim(exception_reason) = '')`,
       )
       .run(batch.id);
 
@@ -576,6 +598,126 @@ export function reimburseExpenseBatchHuman(
     erpEntryId: draft.entryId,
     erpDraftVersion: draft.draftVersion.toString(),
   };
+}
+
+/**
+ * OPC 1-CLICK SIMPLIFICATION: Human-only confirm reimbursed AND immediately post ERP entry
+ * in one click — eliminates the two-step double confirmation and orphan-draft FK deadlocks!
+ */
+export function reimburseAndPostExpenseBatchHuman(
+  handle: BookHandle,
+  params: {
+    batchId: string;
+    period: string;
+    entryDate: string;
+    creditAccountCode?: '1002' | '2202';
+    acknowledgeTitleMismatch?: boolean;
+  },
+  confirmation: HumanConfirmationToken,
+): { batchId: string; erpEntryId: string; postedAt: string; postedBy: string } {
+  assertHumanConfirmation(confirmation);
+  const excHit = handle.db
+    .prepare(
+      `SELECT d.id, d.invoice_no FROM expense_batch_items ebi
+       JOIN documents d ON d.id = ebi.document_id
+       WHERE ebi.batch_id = ?
+         AND (d.status = 'exception' OR (d.exception_reason IS NOT NULL AND trim(d.exception_reason) != ''))`,
+    )
+    .get(params.batchId) as { id: string; invoice_no: string | null } | undefined;
+  if (excHit) {
+    throw new Error(`异常票据 ${excHit.invoice_no ?? excHit.id} 物理禁止报销入账`);
+  }
+
+  const mismatchCnt = Number(
+    (
+      handle.db
+        .prepare(
+          `SELECT COUNT(*) AS cnt FROM expense_batch_items ebi
+           JOIN documents d ON d.id = ebi.document_id
+           WHERE ebi.batch_id = ? AND COALESCE(d.title_mismatch, 0) = 1`,
+        )
+        .get(params.batchId) as { cnt: bigint }
+    ).cnt,
+  );
+  if (mismatchCnt > 0 && !params.acknowledgeTitleMismatch) {
+    throw new Error(`该费用包包含 ${mismatchCnt} 张购买方抬头不符发票，须勾选「我知悉购买方抬头与本公司不符，仍确认入账」后才能提交`);
+  }
+
+  const reimb = reimburseExpenseBatchHuman(handle, params, confirmation);
+  const postedAt = new Date().toISOString();
+
+  withWriteTransaction(handle.db, () => {
+    handle.db
+      .prepare(
+        `UPDATE journal_entries
+         SET status = 'posted',
+             posted_at = ?,
+             posted_by = ?,
+             posted_auth_context = ?,
+             posted_draft_version = ?
+         WHERE id = ? AND status = 'draft'`,
+      )
+      .run(postedAt, confirmation.actorId, confirmation.authContext, BigInt(reimb.erpDraftVersion), reimb.erpEntryId);
+
+    writeAuditLog(handle, {
+      eventType: 'journal_entry_posted',
+      actorKind: 'human',
+      actorId: confirmation.actorId,
+      targetType: 'journal_entry',
+      targetId: reimb.erpEntryId,
+      detail: {
+        period: params.period,
+        sourceBatchId: reimb.batchId,
+        oneClickReimbursePost: true,
+        acknowledgedTitleMismatch: mismatchCnt > 0,
+        authContext: confirmation.authContext,
+      },
+    });
+  });
+
+  return {
+    batchId: reimb.batchId,
+    erpEntryId: reimb.erpEntryId,
+    postedAt,
+    postedBy: confirmation.actorId,
+  };
+}
+
+/**
+ * Human-only removal of an isolated exception/malformed invoice placeholder (never touches matched/valid invoices).
+ */
+export function removeExceptionDocumentHuman(
+  handle: BookHandle,
+  documentId: string,
+  confirmation: HumanConfirmationToken,
+): void {
+  assertHumanConfirmation(confirmation);
+  withWriteTransaction(handle.db, () => {
+    const d = handle.db
+      .prepare(`SELECT id, status, dedup_namespace, invoice_no FROM documents WHERE id = ?`)
+      .get(documentId) as { id: string; status: string; dedup_namespace: string; invoice_no: string | null } | undefined;
+    if (!d) throw new Error('未找到该异常记录');
+    if (d.status !== 'exception' && d.dedup_namespace !== 'parse_exception' && d.dedup_namespace !== 'conflict_exception') {
+      throw new Error('只能移出处于异常隔离队列的坏票或冲突票据，严禁删除正常票据');
+    }
+    const inBatch = handle.db
+      .prepare(`SELECT batch_id FROM expense_batch_items WHERE document_id = ?`)
+      .get(documentId) as { batch_id: string } | undefined;
+    if (inBatch) {
+      throw new Error('该记录已关联费用包，请先在费用包中处理');
+    }
+    handle.db.prepare(`DELETE FROM document_lines WHERE document_id = ?`).run(documentId);
+    handle.db.prepare(`DELETE FROM document_artifacts WHERE document_id = ?`).run(documentId);
+    handle.db.prepare(`DELETE FROM documents WHERE id = ?`).run(documentId);
+    writeAuditLog(handle, {
+      eventType: 'exception_document_removed',
+      actorKind: 'human',
+      actorId: confirmation.actorId,
+      targetType: 'document',
+      targetId: documentId,
+      detail: { invoiceNo: d.invoice_no, namespace: d.dedup_namespace },
+    });
+  });
 }
 
 /**

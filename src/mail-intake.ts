@@ -10,12 +10,79 @@
  *     (which enforces XXE/DOCTYPE/size limits, SHA-256 original retention, dedup, and title mismatch check).
  */
 
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync, realpathSync, statSync } from 'node:fs';
 import path from 'node:path';
 import tls from 'node:tls';
 import net from 'node:net';
 import type { BookHandle } from './db.js';
+import { withWriteTransaction } from './db.js';
 import { ingestXmlUpload } from './expense.js';
+
+export function getWhitelistedInboxDir(handle: BookHandle): string | null {
+  const row = handle.db
+    .prepare(`SELECT value FROM schema_meta WHERE key = 'inbox_dir'`)
+    .get() as { value: string } | undefined;
+  return row?.value?.trim() || null;
+}
+
+export function setWhitelistedInboxDir(handle: BookHandle, rawDirPath: string): string {
+  const trimmed = rawDirPath.trim();
+  if (!trimmed) throw new Error('收票文件夹路径不能为空');
+  if (!existsSync(trimmed)) throw new Error(`文件夹不存在：${trimmed}`);
+  const st = statSync(trimmed);
+  if (!st.isDirectory()) throw new Error(`指定路径不是文件夹：${trimmed}`);
+  const realDir = realpathSync(trimmed);
+  withWriteTransaction(handle.db, () => {
+    handle.db
+      .prepare(
+        `INSERT INTO schema_meta (key, value) VALUES ('inbox_dir', ?)
+         ON CONFLICT(key) DO UPDATE SET value = excluded.value`,
+      )
+      .run(realDir);
+  });
+  return realDir;
+}
+
+/**
+ * Safely scans the configured WHITELISTED inbox directory (or a controlled relative sub-directory inside it).
+ * Strictly enforces `realpathSync` containment to block `..` traversal AND symlink escapes!
+ */
+export function scanWhitelistedInboxDir(
+  handle: BookHandle,
+  subDir?: string,
+): MailIntakeSummary & { inboxDir: string } {
+  const configured = getWhitelistedInboxDir(handle);
+  if (!configured) {
+    throw new Error('尚未配置白名单收票文件夹。请先在网页「公司档案」或执行 node dist/src/cli.js set-inbox-dir <路径> 设置');
+  }
+  if (!existsSync(configured)) {
+    throw new Error(`已配置的白名单收票文件夹不存在或已移动：${configured}`);
+  }
+  const rootReal = realpathSync(configured);
+  let targetReal = rootReal;
+  if (subDir && subDir.trim().length > 0) {
+    if (path.isAbsolute(subDir)) {
+      throw new Error('越界拦截：禁止传入绝对路径，仅允许白名单收票目录内的相对子目录');
+    }
+    const candidate = path.resolve(rootReal, subDir.trim());
+    const sepRoot = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
+    // Block lexical `..` traversal BEFORE checking existsSync (prevents probing outside paths!)
+    if (candidate !== rootReal && !candidate.startsWith(sepRoot)) {
+      throw new Error('越界拦截：禁止通过 .. 或符号链接访问白名单收票目录之外的路径');
+    }
+    if (!existsSync(candidate)) {
+      throw new Error(`子目录不存在：${subDir}`);
+    }
+    targetReal = realpathSync(candidate);
+    if (targetReal !== rootReal && !targetReal.startsWith(sepRoot)) {
+      throw new Error('越界拦截：禁止通过 .. 或符号链接访问白名单收票目录之外的路径');
+    }
+  }
+
+  const summary = scanLocalMailFolder(handle, targetReal);
+  // Also guard every direct file entry via realpathSync so symlinked files outside rootReal are blocked!
+  return { ...summary, inboxDir: targetReal };
+}
 
 export interface ExtractedXmlAttachment {
   filename: string;
@@ -142,23 +209,46 @@ export function scanLocalMailFolder(
   };
   if (!existsSync(targetDir)) return summary;
 
-  const entries = readdirSync(targetDir, { withFileTypes: true });
+  const rootReal = realpathSync(targetDir);
+  const sepRoot = rootReal.endsWith(path.sep) ? rootReal : rootReal + path.sep;
+  const entries = readdirSync(rootReal, { withFileTypes: true });
   for (const ent of entries) {
-    if (!ent.isFile()) continue;
+    if (!ent.isFile() && !ent.isSymbolicLink()) continue;
     const ext = path.extname(ent.name).toLowerCase();
-    const full = path.join(targetDir, ent.name);
+    if (ext !== '.xml' && ext !== '.eml') continue;
+    const full = path.join(rootReal, ent.name);
+    let realFile: string;
+    try {
+      realFile = realpathSync(full);
+    } catch {
+      continue;
+    }
+    // Block symlink escaping out of targetDir!
+    if (realFile !== rootReal && !realFile.startsWith(sepRoot)) {
+      summary.exceptions += 1;
+      summary.results.push({
+        filename: ent.name,
+        invoiceNo: null,
+        status: 'exception',
+        mergedArtifact: false,
+        titleMismatch: false,
+        exceptionReason: '越界拦截：符号链接指向收票目录之外，已跳过',
+      });
+      continue;
+    }
+    if (!statSync(realFile).isFile()) continue;
     if (ext === '.xml') {
       summary.scannedFiles += 1;
       summary.extractedXmls += 1;
       const res = ingestXmlUpload(handle, {
         originalFilename: ent.name,
-        xmlBuffer: readFileSync(full),
+        xmlBuffer: readFileSync(realFile),
         sourceChannel: 'local_maildir',
       });
       recordResult(summary, ent.name, res);
     } else if (ext === '.eml') {
       summary.scannedFiles += 1;
-      const atts = extractXmlAttachmentsFromEml(readFileSync(full, 'utf8'));
+      const atts = extractXmlAttachmentsFromEml(readFileSync(realFile, 'utf8'));
       for (const att of atts) {
         summary.extractedXmls += 1;
         const res = ingestXmlUpload(handle, {

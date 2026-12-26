@@ -55,10 +55,16 @@ import {
   listExpenseBatches,
   listInvoices,
   recordManualPaperExpenseInvoice,
-  reimburseExpenseBatchHuman,
+  reimburseAndPostExpenseBatchHuman,
+  removeExceptionDocumentHuman,
   voidExpenseBatchHuman,
 } from './expense.js';
-import { scanLocalMailFolder } from './mail-intake.js';
+import {
+  getWhitelistedInboxDir,
+  scanLocalMailFolder,
+  scanWhitelistedInboxDir,
+  setWhitelistedInboxDir,
+} from './mail-intake.js';
 import { generateMonthlyArchive, listArchiveBundles } from './archive.js';
 import { buildTracesCsv, buildTracesMarkdown, listInteractionTraces } from './traces.js';
 import { ipCheckContractBackgroundIp, legalReviewContract } from './agents.js';
@@ -192,13 +198,15 @@ function buildBossTodoPayload(handle: BookHandle, summary: ReturnType<typeof get
       const nextCash = curCash + amt;
       const nextAr = Math.max(0, curAr - amt);
       headline = `确认记入账本：收到 ${partyLabel} ¥${amt.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`;
-      impactPreview = `点完后：已收款变 ¥${nextCash.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}，待收款参考减至 ¥${nextAr.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`;
+      impactPreview = `点完后：已收款变 ¥${nextCash.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}；接着点一下「确认抵扣」把待收款减至 ¥${nextAr.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`;
       actionLabel = '确认记账';
     } else if (st === 'expense_batch') {
       billKind = 'expense';
       const amt = Number(totalYuan);
-      headline = `确认公司支出：${partyLabel} 相关成本 ¥${amt.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`;
-      impactPreview = `点完后：公司已记支出增加 ¥${amt.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}，「${partyLabel}」净利自动更新`;
+      headline = `确认公司支出：${meta?.party_name ? `${meta.party_name} 相关成本` : '公司公共费用'} ¥${amt.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`;
+      impactPreview = meta?.party_name
+        ? `点完后：公司已记支出增加 ¥${amt.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}，「${meta.party_name}」净利自动更新`
+        : `点完后：公司已记支出增加 ¥${amt.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}（未关联客户）`;
       actionLabel = '确认记账';
     } else if (st === 'contract_milestone' || st === 'contract') {
       billKind = 'income';
@@ -330,15 +338,30 @@ function buildBootstrapPayload(handle: BookHandle) {
     .get(handle.bookId) as Record<string, unknown> | undefined;
 
   const postedRows = handle.db
-    .prepare(`SELECT id FROM journal_entries WHERE status = 'posted' ORDER BY entry_date DESC, created_at DESC LIMIT 100`)
-    .all() as Array<{ id: string }>;
+    .prepare(`SELECT id, reversal_of_entry_id FROM journal_entries WHERE status = 'posted' ORDER BY entry_date DESC, created_at DESC LIMIT 200`)
+    .all() as Array<{ id: string; reversal_of_entry_id: string | null }>;
+
+  const reversedOriginalIds = new Set<string>();
+  for (const r of postedRows) {
+    if (r.reversal_of_entry_id) reversedOriginalIds.add(r.reversal_of_entry_id);
+  }
 
   const postedEntries = postedRows.map((r) => {
     const detail = getJournalEntryDetail(handle, r.id);
     const postedMeta = handle.db
       .prepare(`SELECT posted_by, posted_at FROM journal_entries WHERE id = ?`)
       .get(r.id) as { posted_by: string | null; posted_at: string | null };
-    return { ...detail, postedBy: postedMeta.posted_by, postedAt: postedMeta.posted_at };
+    const cleanDesc = detail.description.replace(/（待老板确认）/g, '').trim();
+    const isReversal = Boolean(r.reversal_of_entry_id);
+    const isWithdrawn = isReversal || reversedOriginalIds.has(r.id);
+    return {
+      ...detail,
+      description: cleanDesc,
+      reversalOfEntryId: r.reversal_of_entry_id,
+      withdrawn: isWithdrawn,
+      postedBy: postedMeta.posted_by,
+      postedAt: postedMeta.posted_at,
+    };
   });
 
   const openPeriods = handle.db
@@ -367,6 +390,7 @@ function buildBootstrapPayload(handle: BookHandle) {
   return {
     bookId: handle.bookId,
     profile: profile ?? null,
+    inboxDir: getWhitelistedInboxDir(handle),
     customers: listCustomers(handle),
     contracts: listContracts(handle),
     invoices: listInvoices(handle),
@@ -631,6 +655,13 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
         sendJson(res, 200, { ok: true, ...out });
         return;
       }
+      if (method === 'POST' && pathname === '/api/inbox-dir') {
+        const b = await readJsonBody(req);
+        const real = setWhitelistedInboxDir(handle, String(b.inboxDir ?? ''));
+        broadcastUpdate('inbox_dir_updated');
+        sendJson(res, 200, { ok: true, inboxDir: real });
+        return;
+      }
 
       // === Archive Downloads ===
       const arcFileMatch = /^\/api\/archives\/([^/]+)\/(report|manifest)$/.exec(pathname);
@@ -772,7 +803,8 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
         return;
       }
       if (method === 'POST' && pathname === '/api/invoices/scan-mail') {
-        const out = scanLocalMailFolder(handle);
+        const configured = getWhitelistedInboxDir(handle);
+        const out = configured ? scanWhitelistedInboxDir(handle) : scanLocalMailFolder(handle);
         broadcastUpdate('mail_scanned');
         sendJson(res, 200, out);
         return;
@@ -814,17 +846,31 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
           authContext: 'local_web_human_confirm',
           expectedDraftVersion: 1n,
         });
-        const out = reimburseExpenseBatchHuman(
+        const out = reimburseAndPostExpenseBatchHuman(
           handle,
           {
             batchId: decodeURIComponent(reimMatch[1]!),
             period: String(b.period ?? '2026-Q1'),
             entryDate: String(b.entryDate ?? new Date().toISOString().slice(0, 10)),
+            acknowledgeTitleMismatch: Boolean(b.acknowledgeTitleMismatch),
           },
           token,
         );
-        broadcastUpdate('batch_reimbursed');
+        broadcastUpdate('batch_reimbursed_and_posted');
         sendJson(res, 200, out);
+        return;
+      }
+      const rmExcMatch = /^\/api\/human\/invoices\/([^/]+)\/remove-exception$/.exec(pathname);
+      if (method === 'POST' && rmExcMatch) {
+        const b = await readJsonBody(req);
+        const token = issueHumanConfirmation({
+          actorId: String(b.actorId ?? 'local_owner'),
+          authContext: 'local_web_human_confirm',
+          expectedDraftVersion: 1n,
+        });
+        removeExceptionDocumentHuman(handle, decodeURIComponent(rmExcMatch[1]!), token);
+        broadcastUpdate('exception_removed');
+        sendJson(res, 200, { ok: true });
         return;
       }
       const voidBatchMatch = /^\/api\/human\/expense-batches\/([^/]+)\/void$/.exec(pathname);

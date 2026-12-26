@@ -49,11 +49,40 @@ export interface HandoverPackResult {
   disclaimer: string;
 }
 
+const STAGE_CN: Record<string, string> = {
+  lead: '线索', active: '跟进中', won: '已签约', paused: '暂停', archived: '归档',
+};
+const CTR_STATUS_CN: Record<string, string> = {
+  draft: '草稿', signed: '已签约', delivering: '履约中', completed: '已完成', terminated: '已终止',
+};
+const REVIEW_CN: Record<string, string> = {
+  not_reviewed: '未自查', needs_attention: '发现风险', manual_review_required: '待人工复核',
+};
+const DOC_TYPE_CN: Record<string, string> = {
+  einvoice_in: '支出票（进项）', einvoice_out: '开出去的票（销项）', einvoice_red: '红字票', expense_receipt: '费用票',
+};
+const DOC_STATUS_CN: Record<string, string> = {
+  ingested: '待核对', matched: '已报销', exception: '异常待排查',
+};
+
+function fmtLocalExportTime(iso?: string): string {
+  const d = iso ? new Date(iso) : new Date();
+  if (Number.isNaN(d.getTime())) return iso ?? '';
+  const pad = (n: number) => String(n).padStart(2, '0');
+  const offMin = -d.getTimezoneOffset();
+  const sign = offMin >= 0 ? '+' : '-';
+  const hh = pad(Math.floor(Math.abs(offMin) / 60));
+  const mm = pad(Math.abs(offMin) % 60);
+  return `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())} ${pad(d.getHours())}:${pad(d.getMinutes())} (UTC${sign}${hh}:${mm})`;
+}
+
 export function buildMarkdownSummary(handle: BookHandle): string {
   const summary = getFourNumbersSummary(handle);
   const customers = listCustomers(handle);
   const contracts = listContracts(handle);
-  const invoices = listInvoices(handle);
+  const invoices = listInvoices(handle).filter(
+    (i) => i.dedupNamespace !== 'parse_exception' && i.dedupNamespace !== 'conflict_exception',
+  );
 
   const totalRev = customers.reduce((s, c) => s + Number(c.profit.recognizedRevenueExTaxYuan), 0);
   const totalExp = customers.reduce((s, c) => s + Number(c.profit.reimbursedExpenseExTaxYuan), 0);
@@ -63,51 +92,51 @@ export function buildMarkdownSummary(handle: BookHandle): string {
     `# Merid-OPCbot 经营账表汇总`,
     ``,
     `- 账套编号：\`${handle.bookId}\``,
-    `- 导出时间：\`${new Date().toISOString()}\``,
+    `- 导出时间：\`${fmtLocalExportTime()}\``,
     ``,
     `## 一、四数分离与简易利润表`,
     ``,
     `| 指标 | 金额（CNY） | 口径说明 |`,
     `| --- | ---: | --- |`,
-    `| CRM 合同金额 | ${summary.contractAmountYuan} | 非终止合同签约总额 |`,
-    `| 已确认不含税收入 | ${summary.revenueExTaxYuan} | 已过账收入科目贷方合计 |`,
+    `| 签约合同总额 | ${summary.contractAmountYuan} | 非终止合同签约总额 |`,
+    `| 已确认不含税收入 | ${summary.revenueExTaxYuan} | 已正式记账收入合计 |`,
     `| 已开票票面合计 | ${summary.invoicedTotalYuan} | 非异常销项数电票扣红票 |`,
-    `| 已收款资金到账 | ${summary.collectedCashYuan} | 已过账回款凭证金额 |`,
-    `| 剩余应收账款 | ${summary.outstandingReceivableYuan} | 已过账应收借方扣净核销 |`,
-    `| 归集已报销费用（不含税参考） | ${totalExp.toFixed(2)} | 已人工确认报销费用包 |`,
-    `| 简易净利（不含税收入 - 已报销费用） | ${totalNet.toFixed(2)} | 仅供参考，非正式财报 |`,
+    `| 实际收到钱 | ${summary.collectedCashYuan} | 已正式记账回款合计 |`,
+    `| 还差多少没收 | ${summary.outstandingReceivableYuan} | 已记账应收扣除已抵扣回款 |`,
+    `| 已正式记账公司支出（不含税参考） | ${totalExp.toFixed(2)} | 已人工确认并过账的费用包 |`,
+    `| 实际赚到（净利参考） | ${totalNet.toFixed(2)} | 仅供参考，非正式法定财报 |`,
     ``,
     `## 二、CRM 客户台账与单客户净利`,
     ``,
-    `| 客户 | 阶段 | 合同总额 | 已确认收入 | 已收款 | 已报销费用 | 真实净利（不含税） |`,
+    `| 客户 | 阶段 | 合同总额 | 已确认收入 | 已收款 | 已算支出 | 实际赚到（净利） |`,
     `| --- | --- | ---: | ---: | ---: | ---: | ---: |`,
     ...customers.map(
       (c) =>
-        `| ${c.name.replaceAll('|', '/')} | ${c.stage} | ${c.profit.contractTotalYuan} | ${c.profit.recognizedRevenueExTaxYuan} | ${c.profit.collectedCashYuan} | ${c.profit.reimbursedExpenseExTaxYuan} | ${c.profit.netProfitExTaxYuan} |`,
+        `| ${c.name.replaceAll('|', '/')} | ${STAGE_CN[c.stage] ?? c.stage} | ${c.profit.contractTotalYuan} | ${c.profit.recognizedRevenueExTaxYuan} | ${c.profit.collectedCashYuan} | ${c.profit.reimbursedExpenseExTaxYuan} | ${c.profit.netProfitExTaxYuan} |`,
     ),
     ``,
     `## 三、合同与风险概览`,
     ``,
-    `| 合同 | 客户 | 状态 | 合同金额 | 里程碑 | 法务风险 | 知产风险 |`,
+    `| 合同 | 客户 | 状态 | 合同金额 | 进度 | 法务提醒 | 知产提醒 |`,
     `| --- | --- | --- | ---: | :---: | --- | --- |`,
     ...contracts.map(
       (c) =>
-        `| ${c.title.replaceAll('|', '/')} | ${c.partyName.replaceAll('|', '/')} | ${c.status} | ${c.contractAmountYuan} | ${c.fulfilledCount}/${c.milestoneCount} | ${c.legalReviewStatus} | ${c.ipReviewStatus} |`,
+        `| ${c.title.replaceAll('|', '/')} | ${c.partyName.replaceAll('|', '/')} | ${CTR_STATUS_CN[c.status] ?? c.status} | ${c.contractAmountYuan} | ${c.fulfilledCount}/${c.milestoneCount} 期 | ${REVIEW_CN[c.legalReviewStatus] ?? c.legalReviewStatus} | ${REVIEW_CN[c.ipReviewStatus] ?? c.ipReviewStatus} |`,
     ),
     ``,
-    `## 四、发票池明细`,
+    `## 四、有效发票池明细（已排除畸形坏票占位行）`,
     ``,
-    `| 发票号码 | 方向 | 日期 | 销方 | 购方 | 价税合计 | 状态 | 备注/预警 |`,
+    `| 发票号码 | 类型 | 日期 | 对方单位 | 购买方抬头 | 价税合计 | 状态 | 备注/预警 |`,
     `| --- | --- | --- | --- | --- | ---: | --- | --- |`,
     ...invoices.map((i) => {
       const warn = [
         i.titleMismatch ? '抬头不符' : '',
         i.isPaperInvoice ? '纸质票需留原件' : '',
-        i.exceptionReason ? '异常队列' : '',
+        i.exceptionReason ? '异常待排查' : '',
       ]
         .filter(Boolean)
         .join('；');
-      return `| ${i.invoiceNo ?? i.id} | ${i.docType} | ${i.issueDate ?? ''} | ${(i.sellerName ?? '').replaceAll('|', '/')} | ${(i.buyerName ?? '').replaceAll('|', '/')} | ${i.totalIncTaxYuan} | ${i.status} | ${warn || '正常'} |`;
+      return `| ${i.invoiceNo ?? i.id} | ${DOC_TYPE_CN[i.docType] ?? i.docType} | ${i.issueDate ?? ''} | ${(i.sellerName ?? '').replaceAll('|', '/')} | ${(i.buyerName ?? '').replaceAll('|', '/')} | ${i.totalIncTaxYuan} | ${DOC_STATUS_CN[i.status] ?? i.status} | ${warn || '正常'} |`;
     }),
     ``,
     `> 说明：本汇总文件仅在本地生成，供人工查阅或交付专业财税人员核对，不构成法定审计报告或税务申报表。`,
@@ -149,7 +178,7 @@ export function buildExcelCompatibleCsv(
           [
             escapeCsvTextCell(c.id),
             escapeCsvTextCell(c.name),
-            escapeCsvTextCell(c.stage),
+            escapeCsvTextCell(STAGE_CN[c.stage] ?? c.stage),
             escapeCsvTextCell(c.contactName ?? ''),
             escapeCsvTextCell(c.taxId ?? ''),
             escapeCsvTextCell(c.invoiceTitle ?? ''),
@@ -178,21 +207,23 @@ export function buildExcelCompatibleCsv(
             escapeCsvTextCell(c.contractNo ?? ''),
             escapeCsvTextCell(c.title),
             escapeCsvTextCell(c.partyName),
-            escapeCsvTextCell(c.status),
+            escapeCsvTextCell(CTR_STATUS_CN[c.status] ?? c.status),
             escapeCsvAmountCell(c.contractAmountYuan),
             escapeCsvAmountCell(c.invoicedTotalYuan),
             escapeCsvAmountCell(c.collectedCashYuan),
             escapeCsvAmountCell(c.outstandingReceivableYuan),
-            escapeCsvTextCell(`${c.fulfilledCount}/${c.milestoneCount}`),
-            escapeCsvTextCell(c.legalReviewStatus),
-            escapeCsvTextCell(c.ipReviewStatus),
+            escapeCsvTextCell(`${c.fulfilledCount}/${c.milestoneCount} 期`),
+            escapeCsvTextCell(REVIEW_CN[c.legalReviewStatus] ?? c.legalReviewStatus),
+            escapeCsvTextCell(REVIEW_CN[c.ipReviewStatus] ?? c.ipReviewStatus),
           ].join(','),
         ),
       ].join('\r\n') +
       '\r\n'
     );
   }
-  const invoices = listInvoices(handle);
+  const invoices = listInvoices(handle).filter(
+    (i) => i.dedupNamespace !== 'parse_exception' && i.dedupNamespace !== 'conflict_exception',
+  );
   return (
     '\uFEFF' +
     [
@@ -203,18 +234,18 @@ export function buildExcelCompatibleCsv(
         [
           escapeCsvTextCell(i.id),
           escapeCsvTextCell(i.invoiceNo ?? ''),
-          escapeCsvTextCell(i.docType),
+          escapeCsvTextCell(DOC_TYPE_CN[i.docType] ?? i.docType),
           escapeCsvTextCell(i.issueDate ?? ''),
           escapeCsvTextCell(i.sellerName ?? ''),
           escapeCsvTextCell(i.buyerName ?? ''),
           escapeCsvAmountCell(i.totalExTaxYuan),
           escapeCsvAmountCell(i.totalTaxYuan),
           escapeCsvAmountCell(i.totalIncTaxYuan),
-          escapeCsvTextCell(i.status),
+          escapeCsvTextCell(DOC_STATUS_CN[i.status] ?? i.status),
           escapeCsvTextCell(i.titleMismatch ? '是' : '否'),
           escapeCsvTextCell(i.isPaperInvoice ? '是(需留纸质原件)' : '否'),
           escapeCsvTextCell(i.batchId ?? ''),
-          escapeCsvTextCell(i.verificationStatus),
+          escapeCsvTextCell(i.verificationStatus === 'unverified' ? '未查验真伪' : i.verificationStatus),
         ].join(','),
       ),
     ].join('\r\n') +
@@ -230,11 +261,11 @@ export function exportLocalHandoverPack(
   handle: BookHandle,
   options?: { outDirName?: string; actorKind?: 'human' | 'mcp_tool'; actorId?: string },
 ): HandoverPackResult {
-  const folderName = (options?.outDirName ?? `handover_${new Date().toISOString().replaceAll(/[:.]/g, '-')}`).replace(
-    /[^a-zA-Z0-9_-]/g,
-    '_',
-  );
-  const exportDir = resolveSafeSubpath(path.join(handle.dataDir, 'exports'), folderName);
+  const safeBase = (options?.outDirName ?? `handover_${new Date().toISOString().replaceAll(/[:.]/g, '-')}`)
+    .replace(/\.\./g, '_')
+    .replace(/[^a-zA-Z0-9_-]/g, '_')
+    .slice(0, 80) || 'handover_pack';
+  const exportDir = resolveSafeSubpath(path.join(handle.dataDir, 'exports'), safeBase);
   ensurePrivateDir(exportDir);
 
   const originalsDir = path.join(exportDir, 'originals');
@@ -446,7 +477,7 @@ export function exportLocalHandoverPack(
     actorKind: options?.actorKind ?? 'human',
     actorId: options?.actorId ?? 'local_operator',
     targetType: 'export_pack',
-    targetId: folderName,
+    targetId: safeBase,
     detail: { originalCount: copiedOriginals.length, csvCount: 6 },
   });
 

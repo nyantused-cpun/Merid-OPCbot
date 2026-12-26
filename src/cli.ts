@@ -32,7 +32,7 @@ import {
 import { parseYuanToCents } from './money.js';
 import { ingestEInvoiceByImportId, registerControlledImport } from './einvoice-xml.js';
 import { generateMonthlyArchive } from './archive.js';
-import { scanLocalMailFolder } from './mail-intake.js';
+import { scanLocalMailFolder, setWhitelistedInboxDir } from './mail-intake.js';
 import { exportLocalHandoverPack } from './export.js';
 import { runOfflineDemo } from './demo.js';
 import { parseModulesFlag, startMcpStdioServer } from './mcp-stdio.js';
@@ -140,6 +140,19 @@ async function main(): Promise<void> {
       const book = openBook(dataDir);
       try {
         printJson({ ok: true, ...ensureQuarterPeriodForDate(book, dateStr) });
+      } finally {
+        book.close();
+      }
+      return;
+    }
+
+    case 'set-inbox-dir': {
+      const target = argv[1];
+      if (!target || target.startsWith('--')) throw new Error('用法：node dist/src/cli.js set-inbox-dir <本地收票文件夹路径>');
+      const book = openBook(dataDir);
+      try {
+        const real = setWhitelistedInboxDir(book, target);
+        printJson({ ok: true, inboxDir: real });
       } finally {
         book.close();
       }
@@ -434,6 +447,7 @@ async function main(): Promise<void> {
   opcbot init [--data-dir ./data]
   opcbot set-profile --legal-name <name> [--tax-id <id>] [--taxpayer-type small_scale|general]
   opcbot ensure-period [--date YYYY-MM-DD] [--data-dir ./data]
+  opcbot set-inbox-dir <dir> [--data-dir ./data]
   opcbot scan-mail [--folder <path>] [--data-dir ./data]
   opcbot archive --month <YYYY-MM> [--data-dir ./data]
   opcbot stage-einvoice --file <xml> [--data-dir ./data]

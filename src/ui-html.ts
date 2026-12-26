@@ -509,7 +509,7 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
     <div class="card">
       <div class="card-header">
         <h2 class="card-title">待确认费用包与报销记录</h2>
-        <span class="meta">点「确认算公司支出」后会自动推一笔待确认记账单到顶部「待老板确认」</span>
+        <span class="meta">点「确认算公司支出并记账」一次完成报销并正式记入账本</span>
       </div>
       <div class="table-wrap">
         <table>
@@ -551,8 +551,14 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
 
     <div class="card">
       <div class="card-header">
-        <h2 class="card-title">已正式记入账本（防误改锁定）</h2>
-        <span class="meta">记进账本的记录不能直接删除或涂改，保障对账真实可靠</span>
+        <div>
+          <h2 class="card-title">已正式记入账本（防误改锁定）</h2>
+          <div class="meta">记进账本的记录不能直接删除或涂改；未封存期间点「撤回重记」可在后台留痕并前台清爽隐藏</div>
+        </div>
+        <label class="checkbox-inline" style="font-size:12px;color:var(--text-2)">
+          <input type="checkbox" id="toggleShowWithdrawn">
+          <span id="withdrawnToggleLabel">显示已撤回/冲正记录（给代账看）</span>
+        </label>
       </div>
       <div class="table-wrap">
         <table>
@@ -639,6 +645,8 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
     selectedInvoices: new Set(),
     lastModalFocus: null,
     todoCollapsed: false,
+    todoShowAll: false,
+    showWithdrawn: false,
   };
 
   function esc(v) {
@@ -648,6 +656,36 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
     const n = Number(v ?? 0);
     if (!Number.isFinite(n)) return esc(v);
     return '¥' + n.toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+  }
+  function fmtLocalTime(iso) {
+    if (!iso) return '';
+    const d = new Date(iso);
+    if (Number.isNaN(d.getTime())) return String(iso).slice(0, 16).replace('T', ' ');
+    const pad = (n) => String(n).padStart(2, '0');
+    return d.getFullYear() + '-' + pad(d.getMonth() + 1) + '-' + pad(d.getDate()) + ' ' + pad(d.getHours()) + ':' + pad(d.getMinutes());
+  }
+  function setModalError(msg) {
+    let box = document.getElementById('modalInlineErr');
+    if (!box) {
+      box = document.createElement('div');
+      box.id = 'modalInlineErr';
+      box.className = 'notice';
+      box.style.background = 'var(--bad-bg)';
+      box.style.color = 'var(--bad)';
+      box.style.fontWeight = '500';
+      document.getElementById('modalBody').prepend(box);
+    }
+    box.textContent = msg;
+    box.style.display = msg ? 'block' : 'none';
+  }
+  function translateErr(msg) {
+    const s = String(msg || '');
+    if (s.includes('FOREIGN KEY constraint failed')) return '关联的季度或记录不存在，请先在「公司档案」补建对应季度';
+    if (s.includes('draft entries remain')) return '当前季度还有待确认的记账单没处理完，请先处理后再封存';
+    if (s.includes('closed or missing period')) return '所选日期不在未封存的季度范围内，请切换季度或补建账期';
+    if (s.includes('already posted')) return '这笔已经记入账本，无需重复点击';
+    if (s.includes('already been reversed')) return '这笔记录已经撤回过，不能重复撤回';
+    return s;
   }
   function showToast(msg) {
     const el = document.getElementById('toast');
@@ -689,33 +727,50 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
     document.getElementById('bossTodoList').style.display = state.todoCollapsed ? 'none' : 'flex';
     document.getElementById('btnToggleTodo').textContent = state.todoCollapsed ? '展开' : '收起';
   });
-  document.getElementById('btnCompanyProfile').addEventListener('click', () => {
+    document.getElementById('btnCompanyProfile').addEventListener('click', () => {
     const p = (state.bootstrap && state.bootstrap.profile) || {};
+    const curInbox = (state.bootstrap && state.bootstrap.inboxDir) || '';
     const today = new Date().toISOString().slice(0, 10);
     openModal(
-      '公司档案与记账季度',
+      '公司档案与本地设置',
       '<div class="field-row"><label>本公司全称（用于核对发票抬头）*</label><input id="pfName" type="text" value="' + esc(p.legal_name || '') + '" placeholder="如：示例一人科技有限公司"></div>'
         + '<div class="inline-form">'
         + '<div class="field-row"><label>纳税人识别号（税号）</label><input id="pfTax" type="text" value="' + esc(p.tax_id || '') + '"></div>'
         + '<div class="field-row"><label>纳税人类型</label><select id="pfType"><option value="small_scale"' + (p.taxpayer_type !== 'general' ? ' selected' : '') + '>小规模纳税人</option><option value="general"' + (p.taxpayer_type === 'general' ? ' selected' : '') + '>一般纳税人</option></select></div>'
         + '</div>'
+        + '<div class="sunken" style="display:flex;flex-direction:column;gap:8px">'
+        + '<label style="font-size:12px;font-weight:600;color:var(--text-2)">唯一白名单收票文件夹（AI 只能扫描此目录及其子目录，防越界）</label>'
+        + '<div style="display:flex;gap:6px"><input id="pfInboxDir" type="text" value="' + esc(curInbox) + '" placeholder="粘贴本机收票目录绝对路径" style="flex:1"><button type="button" class="btn btn-sm" id="btnSaveInboxDir">保存收票目录</button></div>'
+        + '</div>'
         + '<div class="sunken" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">'
-        + '<span class="meta">如需补建某个日期所在季度账期，点右侧一键创建：</span>'
+        + '<span class="meta">如需补建某个日期所在季度账期：</span>'
         + '<div style="display:flex;gap:6px"><input id="pfPeriodDate" type="date" value="' + today + '"><button type="button" class="btn btn-sm" id="btnEnsurePeriod">补建该季度</button></div>'
         + '</div>',
       '<button class="btn" data-cancel onclick="window.__closeModal()">取消</button>'
         + '<button class="btn btn-primary" id="saveProfileBtn">保存公司档案</button>',
       false
     );
+    document.getElementById('btnSaveInboxDir').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/inbox-dir', {
+          method: 'POST',
+          body: JSON.stringify({ inboxDir: document.getElementById('pfInboxDir').value }),
+        });
+        setModalError('');
+        showToast('白名单收票目录已保存：' + res.inboxDir);
+        await refresh();
+      } catch (e) { setModalError(translateErr(e.message)); }
+    });
     document.getElementById('btnEnsurePeriod').addEventListener('click', async () => {
       try {
         const res = await api('/api/periods/ensure', {
           method: 'POST',
           body: JSON.stringify({ date: document.getElementById('pfPeriodDate').value }),
         });
+        setModalError('');
         showToast('已就绪季度：' + res.period);
         await refresh();
-      } catch (e) { showToast(e.message); }
+      } catch (e) { setModalError(translateErr(e.message)); }
     });
     document.getElementById('saveProfileBtn').addEventListener('click', async () => {
       try {
@@ -730,7 +785,7 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
         closeModal();
         showToast('公司档案已保存，后续收票将自动核对抬头');
         await refresh();
-      } catch (e) { showToast(e.message); }
+      } catch (e) { setModalError(translateErr(e.message)); }
     });
   });
 
@@ -885,19 +940,19 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
       + '<div class="pro-details-body mono">应收明细行 ' + esc(a.itemLineId) + ' ↔ 回款行 ' + esc(a.cashLineId) + ' · 抵扣额 ' + fmtMoney(a.suggestedYuan) + '</div></details>'
       + '</div>'
     );
-    const batchCards = (data.expenseBatches || []).filter((b) => b.status === 'draft').map((b) =>
-      '<div class="bill-card">'
+    const batchCards = (data.expenseBatches || []).filter((b) => b.status === 'draft').map((b) => {
+      return '<div class="bill-card">'
       + '<div class="bill-main">'
       + '<div class="bill-info">'
       + '<div class="bill-tag-row"><span class="badge badge-warn">报销待确认</span><span class="meta">' + esc(b.title) + '</span></div>'
       + '<div class="bill-headline">这 ' + b.itemCount + ' 张发票共 ' + fmtMoney(b.totalIncTaxYuan) + '，算作「' + esc(b.partyName || '公司公共') + '」的项目成本并记公司支出</div>'
-      + '<div class="bill-impact warn">点完后：标记已报销，并生成一笔待确认记账单让你核对</div>'
+      + '<div class="bill-impact warn">点一次直接完成报销并正式记入账本，立刻更新已记支出' + (b.partyName ? '与「' + esc(b.partyName) + '」净利' : '') + '</div>'
       + '</div>'
       + '<div class="bill-actions">'
       + '<button class="btn btn-sm" data-void-batch="' + esc(b.id) + '">放弃这笔</button>'
-      + '<button class="btn btn-primary btn-sm" data-reimburse="' + esc(b.id) + '">确认算公司支出</button>'
-      + '</div></div></div>'
-    );
+      + '<button class="btn btn-primary btn-sm" data-reimburse="' + esc(b.id) + '">确认算公司支出并记账</button>'
+      + '</div></div></div>';
+    });
     const conflictCards = [];
     for (const c of data.customers || []) {
       if (c.openConflictCount > 0) {
@@ -923,9 +978,26 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
     const listEl = document.getElementById('bossTodoList');
     hub.classList.toggle('clean', total === 0);
     titleEl.textContent = '待老板确认（' + total + ' 条）';
-    listEl.innerHTML = total > 0
-      ? allCards.join('')
-      : '<div class="meta">当前没有需要你拍板的事项，所有账目和客户信息都已对齐。</div>';
+    if (total === 0) {
+      listEl.innerHTML = '<div class="meta">当前没有需要你拍板的事项，所有账目和客户信息都已对齐。</div>';
+    } else {
+      // Laptop first-screen friendly: show at most 2 cards by default + expand button!
+      const visibleCards = (!state.todoShowAll && total > 2) ? allCards.slice(0, 2) : allCards;
+      const moreBtn = total > 2
+        ? '<button type="button" class="btn btn-sm btn-ghost" id="btnToggleShowAllTodo" style="align-self:flex-start">'
+          + (state.todoShowAll ? '只显示前 2 条' : '展开其余 ' + (total - 2) + ' 条待确认')
+          + '</button>'
+        : '';
+      listEl.innerHTML = visibleCards.join('') + moreBtn;
+      const moreEl = document.getElementById('btnToggleShowAllTodo');
+      if (moreEl) {
+        moreEl.addEventListener('click', () => {
+          state.todoShowAll = !state.todoShowAll;
+          renderBossTodoHub(data);
+        });
+      }
+    }
+    listEl.style.display = state.todoCollapsed ? 'none' : 'flex';
 
     bindBossCardButtons(listEl, data);
     return total;
@@ -1029,7 +1101,7 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
         closeModal();
         showToast('已正式记入账本');
         await refresh();
-      } catch (e) { showToast(e.message); }
+      } catch (e) { setModalError(translateErr(e.message)); }
     });
   }
 
@@ -1052,43 +1124,51 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
         closeModal();
         showToast('已放弃这笔待确认记录');
         await refresh();
-      } catch (e) { showToast(e.message); }
+      } catch (e) { setModalError(translateErr(e.message)); }
     });
   }
 
   function openReimburseModal(b, data) {
     const today = new Date().toISOString().slice(0, 10);
     const defaultPeriod = data.openPeriods[0]?.period || '2026-Q1';
+    const hasMismatch = b.titleMismatchCount > 0;
     openModal(
-      '确认算公司支出',
-      (b.titleMismatchCount > 0 ? '<div class="notice"><strong>警告：</strong>这个费用包内有 ' + b.titleMismatchCount + ' 张发票购买方抬头与本公司不一致，请确认是否确实可报销！</div>' : '')
+      '确认算公司支出并记账（1 键完成）',
+      (hasMismatch ? '<div class="notice" style="background:var(--bad-bg);color:var(--bad)"><strong>红字预警：</strong>这个费用包内有 ' + b.titleMismatchCount + ' 张发票购买方抬头与本公司不一致！</div>' : '')
         + '<div class="sunken">'
         + '<div class="bill-headline" style="margin-bottom:6px">这 ' + b.itemCount + ' 张发票共 ' + fmtMoney(b.totalIncTaxYuan) + '，算作「' + esc(b.partyName || '公司公共') + '」的项目成本并记公司支出</div>'
-        + '<div class="bill-impact warn">点完后：会先生成一笔待确认记账单摆在顶部，由你最后点一次「确认记账」</div>'
+        + '<div class="bill-impact">点一次即完成报销并正式记入账本，立刻更新已记支出' + (b.partyName ? '与「' + esc(b.partyName) + '」净利' : '') + '</div>'
         + '</div>'
         + '<div class="inline-form">'
         + '<div class="field-row"><label>记在哪个季度</label><input id="reimPeriod" type="text" value="' + esc(defaultPeriod) + '"></div>'
         + '<div class="field-row"><label>日期</label><input id="reimDate" type="date" value="' + esc(today) + '"></div>'
         + '</div>'
-        + '<label class="checkbox-inline"><input type="checkbox" id="reimAck">我已核对发票抬头和金额没问题</label>',
+        + '<label class="checkbox-inline"><input type="checkbox" id="reimAck">我已核对发票金额和费用真实性</label>'
+        + (hasMismatch ? '<label class="checkbox-inline" style="color:var(--bad);font-weight:500"><input type="checkbox" id="reimMismatchAck">我知悉购买方抬头与本公司不符，仍确认入账</label>' : ''),
       '<button class="btn" data-cancel onclick="window.__closeModal()">再想想</button>'
-        + '<button class="btn btn-primary" id="confirmReimburseBtn">确认算公司支出</button>'
+        + '<button class="btn btn-primary" id="confirmReimburseBtn">确认算公司支出并记账</button>'
     );
     document.getElementById('confirmReimburseBtn').addEventListener('click', async () => {
-      if (!document.getElementById('reimAck').checked) { showToast('请先勾选确认'); return; }
+      if (!document.getElementById('reimAck').checked) { setModalError('请先勾选「我已核对发票金额和费用真实性」'); return; }
+      const mismatchEl = document.getElementById('reimMismatchAck');
+      if (hasMismatch && (!mismatchEl || !mismatchEl.checked)) {
+        setModalError('存在购买方抬头不符发票，须勾选红字二次确认后才能提交');
+        return;
+      }
       try {
         await api('/api/human/expense-batches/' + encodeURIComponent(b.id) + '/reimburse', {
           method: 'POST',
           body: JSON.stringify({
             period: document.getElementById('reimPeriod').value.trim(),
             entryDate: document.getElementById('reimDate').value,
+            acknowledgeTitleMismatch: Boolean(mismatchEl && mismatchEl.checked),
             actorId: 'local_owner',
           }),
         });
         closeModal();
-        showToast('已确认算公司支出，待确认记账单已出现在顶部');
+        showToast('已完成报销并正式记入账本！');
         await refresh();
-      } catch (e) { showToast(e.message); }
+      } catch (e) { setModalError(translateErr(e.message)); }
     });
   }
 
@@ -1378,18 +1458,27 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
       invBody.innerHTML = '<tr><td colspan="11" class="empty">发票池为空，拖入数电票 XML 或点「扫描本地邮件夹」即可</td></tr>';
     } else {
       invBody.innerHTML = data.invoices.map((i) => {
-        const selectable = (i.docType === 'einvoice_in' || i.docType === 'expense_receipt') && i.status !== 'exception' && !i.batchId;
+        const isBadRow = i.status === 'exception' || i.dedupNamespace === 'parse_exception' || i.dedupNamespace === 'conflict_exception';
+        const selectable = !isBadRow && (i.docType === 'einvoice_in' || i.docType === 'expense_receipt') && !i.batchId;
         const checked = state.selectedInvoices.has(i.id);
+        const typeLabel = i.dedupNamespace === 'parse_exception'
+          ? '坏票/无法解析（非有效发票）'
+          : i.dedupNamespace === 'conflict_exception'
+            ? '冲突票据（已隔离）'
+            : (dirLabel[i.docType] || i.docType);
         const badges = [];
-        if (i.status === 'exception') badges.push('<span class="badge badge-bad">需人工排查</span>');
+        if (isBadRow) badges.push('<span class="badge badge-bad">异常已隔离</span>');
         else if (i.status === 'matched') badges.push('<span class="badge badge-ok">已报销</span>');
         else badges.push('<span class="badge">待核对</span>');
         if (i.titleMismatch) badges.push('<span class="badge badge-bad">抬头不对</span>');
         if (i.isPaperInvoice) badges.push('<span class="badge badge-warn">纸质票·请留原件</span>');
+        const opCell = isBadRow && !i.batchId
+          ? '<button class="btn btn-sm" data-remove-exc="' + esc(i.id) + '">移出异常记录</button>'
+          : '<span class="mono" style="white-space:nowrap">' + esc(i.batchId || '—') + '</span>';
         return '<tr>'
           + '<td>' + (selectable ? '<input type="checkbox" class="inv-cb" data-id="' + esc(i.id) + '"' + (checked ? ' checked' : '') + '>' : '') + '</td>'
           + '<td class="mono">' + esc(i.invoiceNo || i.id) + '</td>'
-          + '<td><span class="badge">' + esc(dirLabel[i.docType] || i.docType) + '</span></td>'
+          + '<td><span class="badge ' + (isBadRow ? 'badge-bad' : '') + '">' + esc(typeLabel) + '</span>' + (isBadRow && i.exceptionReason ? '<div class="meta" style="color:var(--bad);margin-top:3px">' + esc(i.exceptionReason) + '</div>' : '') + '</td>'
           + '<td class="tnum">' + esc(i.issueDate || '—') + '</td>'
           + '<td>' + esc(i.sellerName || '—') + '</td>'
           + '<td>' + esc(i.buyerName || '—') + (i.titleMismatch ? '<div class="meta" style="color:var(--bad)">' + esc(i.titleMismatchReason || '与本公司抬头不一致') + '</div>' : '') + '</td>'
@@ -1397,9 +1486,28 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
           + '<td class="num">' + fmtMoney(i.totalTaxYuan) + '</td>'
           + '<td class="num"><strong>' + fmtMoney(i.totalIncTaxYuan) + '</strong></td>'
           + '<td><div style="display:flex;gap:4px;flex-wrap:wrap">' + badges.join('') + '</div></td>'
-          + '<td class="mono" style="white-space:nowrap">' + esc(i.batchId || '—') + '</td>'
+          + '<td>' + opCell + '</td>'
           + '</tr>';
       }).join('');
+      invBody.querySelectorAll('[data-remove-exc]').forEach((btn) => btn.addEventListener('click', () => {
+        const docId = btn.dataset.removeExc;
+        openModal(
+          '移出异常记录',
+          '<div class="meta">仅移出处于隔离队列的坏票或冲突票据，不影响任何正常或已报销发票。</div>',
+          '<button class="btn" data-cancel onclick="window.__closeModal()">再想想</button>'
+            + '<button class="btn btn-danger" id="confirmRmExcBtn">确认移出</button>'
+        );
+        document.getElementById('confirmRmExcBtn').addEventListener('click', async () => {
+          try {
+            await api('/api/human/invoices/' + encodeURIComponent(docId) + '/remove-exception', {
+              method: 'POST', body: JSON.stringify({ actorId: 'local_owner' }),
+            });
+            closeModal();
+            showToast('已移出异常记录');
+            await refresh();
+          } catch (e) { setModalError(translateErr(e.message)); }
+        });
+      }));
       invBody.querySelectorAll('.inv-cb').forEach((cb) => cb.addEventListener('change', () => {
         if (cb.checked) state.selectedInvoices.add(cb.dataset.id);
         else state.selectedInvoices.delete(cb.dataset.id);
@@ -1417,7 +1525,7 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
           : b.status === 'voided' ? '<span class="badge">已放弃</span>'
           : '<span class="badge badge-warn">待你确认</span>';
         const ops = b.status === 'draft'
-          ? '<button class="btn btn-primary btn-sm" data-reimburse="' + esc(b.id) + '">确认算公司支出</button> <button class="btn btn-sm" data-void-batch="' + esc(b.id) + '">放弃这笔</button>'
+          ? '<button class="btn btn-primary btn-sm" data-reimburse="' + esc(b.id) + '">确认算公司支出并记账</button> <button class="btn btn-sm" data-void-batch="' + esc(b.id) + '">放弃这笔</button>'
           : '<span class="meta">' + esc(b.reimbursedBy || '') + '</span>';
         return '<tr>'
           + '<td><strong>' + esc(b.title) + '</strong></td>'
@@ -1447,41 +1555,54 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
       ['实际收到多少钱', fmtMoney(s.collectedCashYuan), '已经进账确认的钱（待抵扣 ' + fmtMoney(s.unallocatedReceiptYuan) + '）'],
     ].map(([l, v, n]) => '<div class="kpi"><div class="kpi-label">' + esc(l) + '</div><div class="kpi-val">' + esc(v) + '</div><div class="kpi-note">' + esc(n) + '</div></div>').join('');
 
+    const allPosted = data.postedEntries || [];
+    const withdrawnCount = allPosted.filter((e) => e.withdrawn).length;
+    const toggleLbl = document.getElementById('withdrawnToggleLabel');
+    if (toggleLbl) {
+      toggleLbl.textContent = '显示已撤回/冲正记录（' + withdrawnCount + ' 条 · 给代账看）';
+    }
+    const visiblePosted = state.showWithdrawn ? allPosted : allPosted.filter((e) => !e.withdrawn);
     const pBody = document.getElementById('postedTableBody');
-    if (!data.postedEntries.length) {
-      pBody.innerHTML = '<tr><td colspan="6" class="empty">暂无已记入账本记录</td></tr>';
+    if (!visiblePosted.length) {
+      pBody.innerHTML = '<tr><td colspan="6" class="empty">当前没有生效中的已记账记录' + (withdrawnCount > 0 ? '（已隐藏 ' + withdrawnCount + ' 条撤回/冲正记录）' : '') + '</td></tr>';
     } else {
       const openPeriodSet = new Set((data.openPeriods || []).map((p) => p.period));
-      pBody.innerHTML = data.postedEntries.map((e) =>
-        '<tr>'
-        + '<td class="tnum" style="white-space:nowrap">' + esc(e.entryDate) + '</td>'
-        + '<td><strong>' + esc(e.description) + '</strong></td>'
-        + '<td>' + esc(e.postedBy || '') + '</td>'
-        + '<td><span class="badge badge-ok">已记账锁定</span></td>'
-        + '<td>' + proEntryDetailsHtml(e) + '</td>'
-        + '<td>' + (openPeriodSet.has(e.period) && !e.reversalOfEntryId ? '<button class="btn btn-sm" data-reverse-entry="' + esc(e.entryId) + '" data-period="' + esc(e.period) + '" data-desc="' + esc(e.description) + '">冲销更正</button>' : '<span class="meta">—</span>') + '</td>'
-        + '</tr>'
-      ).join('');
+      pBody.innerHTML = visiblePosted.map((e) => {
+        const statusBadge = e.withdrawn
+          ? '<span class="badge badge-warn">当月已撤回</span>'
+          : (openPeriodSet.has(e.period) ? '<span class="badge badge-ok">已记账锁定</span>' : '<span class="badge">已封存</span>');
+        const opHtml = (!e.withdrawn && openPeriodSet.has(e.period))
+          ? '<button class="btn btn-sm" data-reverse-entry="' + esc(e.entryId) + '" data-period="' + esc(e.period) + '" data-desc="' + esc(e.description) + '">撤回重记</button>'
+          : '<span class="meta">' + (e.withdrawn ? '仅代账可见' : '已封存') + '</span>';
+        return '<tr' + (e.withdrawn ? ' style="opacity:0.65"' : '') + '>'
+          + '<td class="tnum" style="white-space:nowrap">' + esc(e.entryDate) + '</td>'
+          + '<td><strong>' + esc(e.description) + '</strong></td>'
+          + '<td>' + esc(e.postedBy || '') + '</td>'
+          + '<td>' + statusBadge + '</td>'
+          + '<td>' + proEntryDetailsHtml(e) + '</td>'
+          + '<td>' + opHtml + '</td>'
+          + '</tr>';
+      }).join('');
       pBody.querySelectorAll('[data-reverse-entry]').forEach((btn) => btn.addEventListener('click', () => {
         const eid = btn.dataset.reverseEntry;
         const per = btn.dataset.period;
         const desc = btn.dataset.desc;
         const today = new Date().toISOString().slice(0, 10);
         openModal(
-          '冲销更正（全额撤回这笔记录）',
-          '<div class="notice"><strong>重要提示：</strong>会计冲正只撤回账本记录，<strong>不等于</strong>电子税务局开具红字发票；历史原记录仍保留备查。</div>'
+          '撤回重记（仅限未封存期间）',
+          '<div class="notice"><strong>说明：</strong>撤回后后台会完整保留平衡冲正与审计记录，前台默认自动隐藏让账本清爽；如已开数电票，请另行在电子税务局处理红票。</div>'
             + '<div class="sunken"><div class="meta">原记录：' + esc(desc) + '（' + esc(eid) + '）</div></div>'
-            + '<div class="field-row"><label>冲正原因 *</label><input id="revReason" type="text" placeholder="如：重复记账或金额录错"></div>'
+            + '<div class="field-row"><label>撤回原因 *</label><input id="revReason" type="text" value="金额或分类填错了，撤回重记"></div>'
             + '<div class="inline-form">'
-            + '<div class="field-row"><label>冲正季度</label><input id="revPeriod" type="text" value="' + esc(per) + '"></div>'
-            + '<div class="field-row"><label>冲正日期</label><input id="revDate" type="date" value="' + today + '"></div>'
+            + '<div class="field-row"><label>所属季度</label><input id="revPeriod" type="text" value="' + esc(per) + '"></div>'
+            + '<div class="field-row"><label>撤回日期</label><input id="revDate" type="date" value="' + today + '"></div>'
             + '</div>',
           '<button class="btn" data-cancel onclick="window.__closeModal()">再想想</button>'
-            + '<button class="btn btn-danger" id="confirmReverseBtn">确认冲销更正</button>'
+            + '<button class="btn btn-danger" id="confirmReverseBtn">确认撤回重记</button>'
         );
         document.getElementById('confirmReverseBtn').addEventListener('click', async () => {
           const reason = document.getElementById('revReason').value.trim();
-          if (!reason) { showToast('请填写冲正原因'); return; }
+          if (!reason) { setModalError('请填写撤回原因'); return; }
           try {
             await api('/api/human/entries/reverse', {
               method: 'POST',
@@ -1494,9 +1615,9 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
               }),
             });
             closeModal();
-            showToast('已完成全额冲销更正');
+            showToast('已撤回并在前台隐藏（后台已留存完整冲正记录）');
             await refresh();
-          } catch (e) { showToast(e.message); }
+          } catch (e) { setModalError(translateErr(e.message)); }
         });
       }));
     }
@@ -1533,7 +1654,7 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
         + '<td><span class="badge ' + (a.usabilityOk ? 'badge-ok' : 'badge-bad') + '">' + (a.usabilityOk ? '通过' : '异常') + '</span></td>'
         + '<td><span class="badge ' + (a.securityOk ? 'badge-ok' : 'badge-warn') + '">' + (a.securityOk ? '通过' : '待处理') + '</span></td>'
         + '<td class="num">' + a.paperInvoiceCount + '</td>'
-        + '<td class="meta">' + esc(a.createdAt.slice(0, 16).replace('T', ' ')) + '</td>'
+        + '<td class="meta">' + esc(fmtLocalTime(a.createdAt)) + '</td>'
         + '<td><div style="display:flex;gap:6px;flex-wrap:wrap">'
         + '<a class="btn btn-sm" href="/api/archives/' + encodeURIComponent(a.id) + '/report" download>报告.md</a>'
         + '<a class="btn btn-sm" href="/api/archives/' + encodeURIComponent(a.id) + '/manifest" download>清单.json</a>'
@@ -1544,6 +1665,11 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
   }
 
   window.__closeModal = closeModal;
+
+  document.getElementById('toggleShowWithdrawn').addEventListener('change', (e) => {
+    state.showWithdrawn = Boolean(e.target.checked);
+    if (state.bootstrap) renderErp(state.bootstrap);
+  });
 
   document.getElementById('crmSearch').addEventListener('input', () => {
     if (state.bootstrap) renderCrm(state.bootstrap);
@@ -1632,9 +1758,8 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
 
   async function uploadFiles(files) {
     if (!files || !files.length) return;
-    let ok = 0, warn = 0;
+    let ok = 0, dedup = 0, warn = 0;
     for (const file of files) {
-      // Read raw bytes -> base64 so UTF-8 BOM & original SHA-256 stay 100% intact!
       const buf = new Uint8Array(await file.arrayBuffer());
       let bin = '';
       for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
@@ -1645,13 +1770,17 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
           body: JSON.stringify({ filename: file.name, xmlBase64 }),
         });
         if (res.status === 'exception' || res.titleMismatch) warn++;
+        else if (res.mergedArtifact) dedup++;
         else ok++;
       } catch (e) {
         warn++;
-        showToast(file.name + ': ' + e.message);
+        showToast(file.name + ': ' + translateErr(e.message));
       }
     }
-    showToast('已处理 ' + (ok + warn) + ' 份发票（正常 ' + ok + '，异常或抬头不对 ' + warn + '）');
+    const parts = ['新入池 ' + ok + ' 张'];
+    if (dedup > 0) parts.push('已去重跳过 ' + dedup + ' 张');
+    if (warn > 0) parts.push('异常/抬头预警 ' + warn + ' 张');
+    showToast('已处理 ' + (ok + dedup + warn) + ' 份发票：' + parts.join('，'));
     fi.value = '';
     await refresh();
   }
@@ -1759,7 +1888,7 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
         closeModal();
         showToast('本季账本已封存锁定');
         await refresh();
-      } catch (e) { showToast(e.message); }
+      } catch (e) { setModalError(translateErr(e.message)); }
     });
   });
 

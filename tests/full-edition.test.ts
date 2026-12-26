@@ -28,10 +28,16 @@ import {
   ingestXmlUpload,
   listInvoices,
   recordManualPaperExpenseInvoice,
+  reimburseAndPostExpenseBatchHuman,
   reimburseExpenseBatchHuman,
+  removeExceptionDocumentHuman,
 } from '../src/expense.js';
 import { parseWhitelistedEInvoiceXml } from '../src/einvoice-xml.js';
-import { scanLocalMailFolder } from '../src/mail-intake.js';
+import {
+  scanLocalMailFolder,
+  scanWhitelistedInboxDir,
+  setWhitelistedInboxDir,
+} from '../src/mail-intake.js';
 import { ARCHIVE_COMPLIANCE_NOTICE, generateMonthlyArchive } from '../src/archive.js';
 import { buildExcelCompatibleCsv, buildMarkdownSummary } from '../src/export.js';
 import { buildTracesCsv, buildTracesMarkdown, listInteractionTraces, recordInteractionTrace } from '../src/traces.js';
@@ -731,11 +737,157 @@ describe('SYZ-541 Full Edition: CRM, Contracts, Expense Pool, Archive, Security 
 
         // UI Shift-Left contract check: plain-language preview & collapsed details
         const html = await doReq('/', 'GET', { Host: `127.0.0.1:${srv.port}` });
-        assert.match(html.body, /点完后/);
+        assert.match(html.body, /点一次|点完后/);
         assert.match(html.body, /<details class="pro-details">/);
       } finally {
         await srv.close();
       }
+    } finally {
+      book.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('Final OPC polish: whitelisted inbox dir boundary, 1-click reimburse+post, clean undo/void unbind, conflict isolation, review dedup, business-month archive & Chinese CSV labels', () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'opcbot-final-polish-'));
+    const outsideDir = path.join(dir, 'outside-secret');
+    const book = openBook(dir);
+    try {
+      seedDefaultAccounts(book);
+      ensureAccountingPeriod(book, '2026-Q1', '2026-01-01', '2026-03-31');
+      upsertCompanyProfile(book, {
+        legalName: '示例一人科技有限公司（合成演示主体）',
+        taxId: '91000000DEMO0001X1',
+        taxpayerType: 'small_scale',
+        filingCycle: 'quarterly',
+      });
+
+      // 1. Whitelisted inbox directory & traversal rejection
+      assert.throws(() => scanWhitelistedInboxDir(book), /尚未配置白名单收票文件夹/);
+      setWhitelistedInboxDir(book, path.join(dir, 'mail-inbox'));
+      assert.throws(() => scanWhitelistedInboxDir(book, '../outside'), /越界拦截/);
+      assert.throws(() => scanWhitelistedInboxDir(book, path.resolve(outsideDir)), /越界拦截/);
+      writeFileSync(
+        path.join(dir, 'mail-inbox', 'cloud.xml'),
+        readFileSync(path.join(FIXTURES_DIR, 'synthetic-einvoice-expense-cloud.xml')),
+      );
+      const scanRes = handleMcpToolCall(book, 'expense_scan_inbox_dir', {}) as { ingested: number };
+      assert.equal(scanRes.ingested, 1);
+
+      // 2. Conflict upload MUST NOT corrupt existing valid/ingested invoice!
+      const cloudValid = listInvoices(book).find((i) => i.invoiceNo === '26312000000000002088')!;
+      assert.equal(cloudValid.status, 'ingested');
+      const tampered = readFileSync(path.join(FIXTURES_DIR, 'synthetic-einvoice-expense-cloud.xml'), 'utf8')
+        .replaceAll('>3000.00<', '>9000.00<')
+        .replaceAll('>180.00<', '>540.00<')
+        .replaceAll('>3180.00<', '>9540.00<');
+      const conflictRes = ingestXmlUpload(book, {
+        originalFilename: 'conflict.xml',
+        xmlBuffer: Buffer.from(tampered, 'utf8'),
+        sourceChannel: 'manual_upload',
+      });
+      assert.equal(conflictRes.status, 'exception');
+      assert.notEqual(conflictRes.documentId, cloudValid.id);
+      const stillValid = listInvoices(book).find((i) => i.id === cloudValid.id)!;
+      assert.equal(stillValid.status, 'ingested');
+      const confirm = issueHumanConfirmation({ actorId: 'owner', authContext: 'human_test_harness', expectedDraftVersion: 1n });
+      removeExceptionDocumentHuman(book, conflictRes.documentId, confirm);
+
+      // 3. 1-click reimburse + post!
+      const p1 = createCustomer(book, { name: '一击报销客户', source: 'human' });
+      const batch = createExpenseBatchDraft(book, {
+        title: '云算力1键报销',
+        documentIds: [cloudValid.id],
+        partyId: p1,
+      });
+      const oneClick = reimburseAndPostExpenseBatchHuman(
+        book,
+        { batchId: batch.batchId, period: '2026-Q1', entryDate: '2026-02-14' },
+        confirm,
+      );
+      const jeRow = book.db.prepare(`SELECT status FROM journal_entries WHERE id = ?`).get(oneClick.erpEntryId) as { status: string };
+      assert.equal(jeRow.status, 'posted');
+      const profit = getCustomerProfitSummary(book, p1);
+      assert.equal(profit.reimbursedExpenseIncTaxYuan, '3180.00');
+
+      // 4. Title-mismatch invoice requires explicit acknowledgeTitleMismatch flag!
+      const badTitle = ingestXmlUpload(book, {
+        originalFilename: 'bad-title.xml',
+        xmlBuffer: readFileSync(path.join(FIXTURES_DIR, 'synthetic-einvoice-mismatch-title.xml')),
+        sourceChannel: 'manual_upload',
+      });
+      const mmBatch = createExpenseBatchDraft(book, {
+        title: '抬头不符测试',
+        documentIds: [badTitle.documentId],
+        partyId: p1,
+      });
+      assert.throws(
+        () => reimburseAndPostExpenseBatchHuman(book, { batchId: mmBatch.batchId, period: '2026-Q1', entryDate: '2026-02-15' }, confirm),
+        /购买方抬头与本公司不符/,
+      );
+
+      // 5. Legacy/CLI draft void unbinds expense_batches.erp_entry_id without FK error!
+      const legacyDraft = createDraftEntry(book, {
+        period: '2026-Q1',
+        entryDate: '2026-02-16',
+        description: '历史报销草稿',
+        sourceType: 'manual',
+        sourceId: 'legacy_1',
+        sourceEvent: 'evt',
+        lines: [
+          { accountCode: '6602', amountCents: 10000n },
+          { accountCode: '1002', amountCents: -10000n },
+        ],
+      });
+      book.db.prepare(`UPDATE expense_batches SET erp_entry_id = ? WHERE id = ?`).run(legacyDraft.entryId, mmBatch.batchId);
+      voidDraftEntryHuman(book, { entryId: legacyDraft.entryId, reason: '清理历史草稿' }, confirm);
+
+      // 6. Contract repeated legal/IP review replaces instead of duplicating findings!
+      const ctr = createContractWithMilestones(book, {
+        partyId: p1,
+        title: '重复审查测试合同',
+        contractAmountCents: 5000000n,
+      });
+      const txt = readFileSync(path.join(FIXTURES_DIR, 'synthetic-contract-small-scale.txt'), 'utf8');
+      legalReviewContract(book, { contractId: ctr, contractText: txt });
+      const firstCount = getContractDetail(book, ctr).findings.filter((f) => f.agentDomain === 'legal').length;
+      legalReviewContract(book, { contractId: ctr, contractText: txt });
+      const secondCount = getContractDetail(book, ctr).findings.filter((f) => f.agentDomain === 'legal').length;
+      assert.equal(secondCount, firstCount);
+
+      // 7. Malformed XML placeholder does NOT appear as valid invoice in CSV; CSV uses Chinese labels
+      ingestXmlUpload(book, {
+        originalFilename: 'malformed.xml',
+        xmlBuffer: Buffer.from('<bad><xml', 'utf8'),
+        sourceChannel: 'manual_upload',
+      });
+      const invCsv = buildExcelCompatibleCsv(book, 'invoices');
+      assert.equal(invCsv.includes('malformed'), false);
+      assert.match(invCsv, /支出票（进项）/);
+      assert.match(invCsv, /已报销/);
+
+      // 8. Monthly archive groups business-date month & matches audit logs
+      const arc = generateMonthlyArchive(book, '2026-02', { createdBy: 'owner' });
+      assert.ok(arc.report.counts.expenseBatches >= 1);
+      assert.ok(arc.report.counts.auditLogs >= 1);
+
+      // 9. ledger_create_draft rejects mismatched period & entry_date cleanly
+      assert.throws(
+        () =>
+          createDraftEntry(book, {
+            period: '2026-Q1',
+            entryDate: '2026-12-26',
+            description: '错期草稿',
+            sourceType: 'manual',
+            sourceId: 'bad_period',
+            sourceEvent: 'e1',
+            lines: [
+              { accountCode: '6602', amountCents: 100n },
+              { accountCode: '1002', amountCents: -100n },
+            ],
+          }),
+        /不在会计期/,
+      );
     } finally {
       book.close();
       rmSync(dir, { recursive: true, force: true });

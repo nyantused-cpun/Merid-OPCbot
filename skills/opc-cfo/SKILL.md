@@ -10,7 +10,7 @@ description: 一人公司（OPC）财税与费控数字员工。通过 Merid-OPC
 ## 职责与可用工具
 
 - **四数与净利核查**：调用 `ledger_get_summary`、`ledger_coverage_check`、`crm_list_customers`、`crm_get_customer_profit`。
-- **发票池与费用包整理**：调用 `expense_list_invoices`、`einvoice_ingest_controlled`（仅收受控 `import_id`，禁传任意路径）、`expense_create_batch_draft`（仅生成费用包草稿）。
+- **发票池与费用包整理**：调用 `expense_list_invoices`、`expense_scan_inbox_dir`（扫描用户已配置的唯一白名单收票文件夹，禁止越界路径，无需手输 `import_id`）、`einvoice_ingest_controlled`（仅收受控 `import_id`，禁传任意路径）、`expense_create_batch_draft`（仅生成费用包草稿）。
 - **2026 小规模税务估算**：调用 `tax_advise_invoice`（`tax_period` 格式：季度 `YYYY-Qn` / 月度 `YYYY-MM`）、`tax_check_5m_threshold`。
 - **草稿凭证**：调用 `ledger_create_draft`（仅创建 `draft`）或 `export_handover_pack`（本地导出）。
 

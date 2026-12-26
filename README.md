@@ -34,6 +34,7 @@ node dist/src/cli.js install-skills [--target ~/.agents/skills]
 node dist/src/cli.js demo [--keep]
 node dist/src/cli.js set-profile --legal-name <公司名> [--tax-id <税号>] [--taxpayer-type small_scale|general]
 node dist/src/cli.js ensure-period [--date YYYY-MM-DD]
+node dist/src/cli.js set-inbox-dir <本地白名单收票文件夹>
 node dist/src/cli.js scan-mail [--folder <maildir>] [--data-dir ./data]
 node dist/src/cli.js archive --month YYYY-MM [--data-dir ./data]
 ```
@@ -62,7 +63,7 @@ node dist/src/cli.js archive --month YYYY-MM [--data-dir ./data]
 | --- | :---: | :---: |
 | CRM 客户列表 / 单客户净利 / 建客查重 / 提议改字段（尊重人工锁）/ 时间线 | ✅ | ✅（`--modules=crm`） |
 | 合同台账 / 建合同草稿 / 法务自查 / 知产自查 / 软著与商标清单 | ✅ | ✅（`--modules=contract`） |
-| 发票池查询 / 受控 `import_id` 解析 XML / 生成费用包草稿 | ✅（网页支持拖拽上传） | ✅（`--modules=expense`，严禁 `file_path`） |
+| 发票池查询 / 扫描白名单收票文件夹（`expense_scan_inbox_dir`）/ 受控 `import_id` 解析 XML / 生成费用包草稿 | ✅（网页支持拖拽上传） | ✅（`--modules=expense`，严禁任意路径） |
 | 2026 小规模开票要素建议（`tax_period`: `YYYY-Qn` / `YYYY-MM`）/ 500 万滚动提醒 | 仅库/演示 | ✅（`--modules=erp`） |
 | 创建复式记账草稿（`draft`） | 仅库/演示 | ✅（`--modules=erp`，严禁 `confirmed_by`） |
 | 四数分离摘要 / 缺账覆盖检查（含待人工确认草稿的完整科目与金额明细，未履约合同仅提示不报缺账） | ✅ | ✅（`--modules=erp`） |
