@@ -25,16 +25,20 @@ npm test             # 运行全部回归与完整版新增自动化测试
 npm run ui           # 启动本地 4 活表网页（仅监听 127.0.0.1:3721，自动打开默认浏览器）
 ```
 
-统一 `bin` 命令（`opcbot`）：
+统一 `bin` 命令（本仓尚未发布 npm，克隆编译后请用 `node dist/src/cli.js ...` 或 `npm link` 后直接用 `opcbot`）：
 
 ```bash
-opcbot ui [--data-dir ./data] [--port 3721] [--open]
-opcbot mcp [--data-dir ./data] [--modules=crm,contract,expense,erp]
-opcbot install-skills [--target ~/.agents/skills]
-opcbot demo [--keep]
-opcbot scan-mail [--folder <maildir>] [--data-dir ./data]
-opcbot archive --month YYYY-MM [--data-dir ./data]
+node dist/src/cli.js ui [--data-dir ./data] [--port 3721] [--open]
+node dist/src/cli.js mcp [--data-dir ./data] [--modules=crm,contract,expense,erp,trace]
+node dist/src/cli.js install-skills [--target ~/.agents/skills]
+node dist/src/cli.js demo [--keep]
+node dist/src/cli.js set-profile --legal-name <公司名> [--tax-id <税号>] [--taxpayer-type small_scale|general]
+node dist/src/cli.js ensure-period [--date YYYY-MM-DD]
+node dist/src/cli.js scan-mail [--folder <maildir>] [--data-dir ./data]
+node dist/src/cli.js archive --month YYYY-MM [--data-dir ./data]
 ```
+
+> **安全边界如实说明**：`stdio` MCP 进程在物理上**不注册、不暴露**任何过账、核销、报销、作废、关账、冲正或档案归档工具。本地网页服务（`127.0.0.1`）通过 `Host` 白名单、`Origin` 校验、`Sec-Fetch-Site` 拦截跨站请求与会话随机 `X-OPC-CSRF` 令牌防御浏览器跨站伪造；但在同一台电脑、同一系统用户下具有本机网络权限的任意进程仍可访问 `127.0.0.1`（如遇更高隔离要求，请使用独立系统账户运行或仅通过 CLI `--confirm-human` 执行）。
 
 ---
 

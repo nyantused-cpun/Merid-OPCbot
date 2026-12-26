@@ -18,6 +18,7 @@ import {
   allocateSettlementHuman,
   closePeriodHuman,
   ensureAccountingPeriod,
+  ensureQuarterPeriodForDate,
   getFourNumbersSummary,
   getJournalEntryDetail,
   issueHumanConfirmation,
@@ -25,6 +26,7 @@ import {
   postDraftEntryHuman,
   reversePostedEntryHuman,
   seedDefaultAccounts,
+  upsertCompanyProfile,
   voidDraftEntryHuman,
 } from './ledger.js';
 import { parseYuanToCents } from './money.js';
@@ -103,8 +105,41 @@ async function main(): Promise<void> {
       const book = openBook(dataDir);
       try {
         seedDefaultAccounts(book);
-        ensureAccountingPeriod(book, '2026-Q1', '2026-01-01', '2026-03-31');
-        printJson({ ok: true, bookId: book.bookId, dataDir: book.dataDir });
+        const today = new Date().toISOString().slice(0, 10);
+        const p = ensureQuarterPeriodForDate(book, today);
+        printJson({ ok: true, bookId: book.bookId, dataDir: book.dataDir, ensuredPeriod: p });
+      } finally {
+        book.close();
+      }
+      return;
+    }
+
+    case 'set-profile': {
+      const legalName = getArg(argv, '--legal-name');
+      const taxId = getArg(argv, '--tax-id');
+      const taxpayerType = getArg(argv, '--taxpayer-type') === 'general' ? 'general' : 'small_scale';
+      const filingCycle = getArg(argv, '--filing-cycle') === 'monthly' ? 'monthly' : 'quarterly';
+      if (!legalName) throw new Error('missing --legal-name <company-name>');
+      const book = openBook(dataDir);
+      try {
+        upsertCompanyProfile(book, {
+          legalName,
+          ...(taxId ? { taxId } : {}),
+          taxpayerType,
+          filingCycle,
+        });
+        printJson({ ok: true, legalName, taxpayerType, filingCycle });
+      } finally {
+        book.close();
+      }
+      return;
+    }
+
+    case 'ensure-period': {
+      const dateStr = getArg(argv, '--date') ?? new Date().toISOString().slice(0, 10);
+      const book = openBook(dataDir);
+      try {
+        printJson({ ok: true, ...ensureQuarterPeriodForDate(book, dateStr) });
       } finally {
         book.close();
       }
@@ -393,10 +428,12 @@ async function main(): Promise<void> {
       process.stdout.write(`Merid-OPCbot CLI (Node >= 24, 零运行时依赖, 默认离线/零外发)
 用法:
   opcbot ui [--data-dir ./data] [--port 3721] [--open]
-  opcbot mcp [--data-dir ./data] [--modules=crm,contract,expense,erp]
+  opcbot mcp [--data-dir ./data] [--modules=crm,contract,expense,erp,trace]
   opcbot install-skills [--target ~/.agents/skills]
   opcbot demo [--keep]
   opcbot init [--data-dir ./data]
+  opcbot set-profile --legal-name <name> [--tax-id <id>] [--taxpayer-type small_scale|general]
+  opcbot ensure-period [--date YYYY-MM-DD] [--data-dir ./data]
   opcbot scan-mail [--folder <path>] [--data-dir ./data]
   opcbot archive --month <YYYY-MM> [--data-dir ./data]
   opcbot stage-einvoice --file <xml> [--data-dir ./data]

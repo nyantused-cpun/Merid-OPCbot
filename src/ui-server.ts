@@ -16,10 +16,13 @@
 import http from 'node:http';
 import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { existsSync, readFileSync } from 'node:fs';
+import path from 'node:path';
 import { openBook, type BookHandle } from './db.js';
 import {
   allocateSettlementHuman,
   closePeriodHuman,
+  ensureQuarterPeriodForDate,
   getFourNumbersSummary,
   getJournalEntryDetail,
   issueHumanConfirmation,
@@ -28,6 +31,7 @@ import {
   postDraftEntryHuman,
   reversePostedEntryHuman,
   seedDefaultAccounts,
+  upsertCompanyProfile,
   voidDraftEntryHuman,
 } from './ledger.js';
 import {
@@ -43,6 +47,7 @@ import {
   createContractWithMilestones,
   getContractDetail,
   listContracts,
+  updateContractMeta,
 } from './contracts.js';
 import {
   createExpenseBatchDraft,
@@ -394,6 +399,8 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
   const csrfToken = randomBytes(24).toString('base64url');
   const handle = openBook(options.dataDir);
   seedDefaultAccounts(handle);
+  // Ensure today's quarterly accounting period exists so fresh books never hit FK dead-ends!
+  ensureQuarterPeriodForDate(handle, new Date().toISOString().slice(0, 10));
 
   const sseClients = new Set<http.ServerResponse>();
   let lastDataVersion = 0n;
@@ -445,8 +452,12 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
       const parsedUrl = new URL(req.url ?? '/', `http://127.0.0.1:${actualPort}`);
       const pathname = parsedUrl.pathname;
 
-      // 2. Origin & CSRF checks for all state-mutating requests
+      // 2. Origin, Sec-Fetch-Site & CSRF checks for all state-mutating requests
       if (method !== 'GET' && method !== 'HEAD') {
+        if (String(req.headers['sec-fetch-site'] ?? '').toLowerCase() === 'cross-site') {
+          sendJson(res, 403, { error: 'Forbidden cross-site request' });
+          return;
+        }
         if (!isAllowedOrigin(req.headers.origin, actualPort)) {
           sendJson(res, 403, { error: 'Forbidden Origin header' });
           return;
@@ -456,6 +467,12 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
           sendJson(res, 403, { error: 'Invalid or missing X-OPC-CSRF token' });
           return;
         }
+      }
+
+      if (method === 'GET' && pathname === '/favicon.ico') {
+        res.writeHead(204);
+        res.end();
+        return;
       }
 
       // === HTML Root ===
@@ -589,18 +606,102 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
         return;
       }
 
+      // === Company Profile & Accounting Periods ===
+      if (method === 'POST' && pathname === '/api/company-profile') {
+        const b = await readJsonBody(req);
+        const legalName = String(b.legalName ?? '').trim();
+        if (!legalName) throw new Error('请填写本公司全称（开票抬头）');
+        upsertCompanyProfile(handle, {
+          legalName,
+          ...(b.taxId ? { taxId: String(b.taxId).trim() } : {}),
+          taxpayerType: b.taxpayerType === 'general' ? 'general' : 'small_scale',
+          filingCycle: b.filingCycle === 'monthly' ? 'monthly' : 'quarterly',
+        });
+        broadcastUpdate('profile_updated');
+        sendJson(res, 200, { ok: true });
+        return;
+      }
+      if (method === 'POST' && pathname === '/api/periods/ensure') {
+        const b = await readJsonBody(req);
+        const out = ensureQuarterPeriodForDate(
+          handle,
+          String(b.date ?? new Date().toISOString().slice(0, 10)),
+        );
+        broadcastUpdate('period_ensured');
+        sendJson(res, 200, { ok: true, ...out });
+        return;
+      }
+
+      // === Archive Downloads ===
+      const arcFileMatch = /^\/api\/archives\/([^/]+)\/(report|manifest)$/.exec(pathname);
+      if (method === 'GET' && arcFileMatch) {
+        const arcId = decodeURIComponent(arcFileMatch[1]!);
+        const kind = arcFileMatch[2]!;
+        const row = handle.db
+          .prepare(`SELECT bundle_dir FROM archive_bundles WHERE id = ?`)
+          .get(arcId) as { bundle_dir: string } | undefined;
+        if (!row) {
+          sendJson(res, 404, { error: 'archive bundle not found' });
+          return;
+        }
+        const filename = kind === 'report' ? 'four_properties_report.md' : 'archive_manifest.json';
+        const full = path.join(row.bundle_dir, filename);
+        if (!existsSync(full)) {
+          sendJson(res, 404, { error: 'archive file missing on disk' });
+          return;
+        }
+        res.writeHead(200, {
+          'Content-Type': kind === 'report' ? 'text/markdown; charset=utf-8' : 'application/json; charset=utf-8',
+          'Content-Disposition': `attachment; filename="${arcId}_${filename}"`,
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(readFileSync(full));
+        return;
+      }
+
       // === Contracts / CLO / IP ===
       if (method === 'POST' && pathname === '/api/contracts') {
         const b = await readJsonBody(req);
+        const rawMs = Array.isArray(b.milestones) ? b.milestones : [];
+        const milestones = rawMs
+          .filter((m) => m && typeof m === 'object')
+          .map((m, idx) => {
+            const o = m as Record<string, unknown>;
+            return {
+              seqNo: idx + 1,
+              title: String(o.title ?? `第 ${idx + 1} 期`),
+              amountCents: parseYuanToCents(String(o.amountYuan ?? '0')),
+              recognitionRule: String(o.recognitionRule ?? '双方确认交付验收后记收入'),
+              evidenceRequired: String(o.evidenceRequired ?? '验收确认记录'),
+            };
+          });
         const id = createContractWithMilestones(handle, {
           partyId: String(b.partyId ?? ''),
           title: String(b.title ?? ''),
           contractAmountCents: parseYuanToCents(String(b.contractAmountYuan ?? '0')),
           status: b.status === 'signed' ? 'signed' : 'draft',
           rawText: String(b.rawText ?? ''),
+          ...(milestones.length ? { milestones } : {}),
         });
         broadcastUpdate('contract_created');
         sendJson(res, 201, { ok: true, contractId: id });
+        return;
+      }
+      const ctrStatusMatch = /^\/api\/contracts\/([^/]+)\/status$/.exec(pathname);
+      if (method === 'POST' && ctrStatusMatch) {
+        const b = await readJsonBody(req);
+        const allowed = ['draft', 'signed', 'delivering', 'completed', 'terminated'] as const;
+        const st = String(b.status ?? 'draft');
+        if (!allowed.includes(st as (typeof allowed)[number])) {
+          throw new Error(`invalid contract status: ${st}`);
+        }
+        updateContractMeta(handle, {
+          contractId: decodeURIComponent(ctrStatusMatch[1]!),
+          status: st as (typeof allowed)[number],
+          ...(b.notes !== undefined ? { notes: String(b.notes) } : {}),
+        });
+        broadcastUpdate('contract_updated');
+        sendJson(res, 200, { ok: true });
         return;
       }
       const ctrMatch = /^\/api\/contracts\/([^/]+)$/.exec(pathname);
@@ -656,10 +757,14 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
       if (method === 'POST' && pathname === '/api/invoices/upload-xml') {
         const b = await readJsonBody(req);
         const filename = String(b.filename ?? 'upload.xml');
-        const xmlText = String(b.xmlText ?? '');
+        // Prefer byte-exact base64 upload so UTF-8 BOM & original SHA-256 stay 100% intact!
+        const xmlBuffer =
+          typeof b.xmlBase64 === 'string' && b.xmlBase64.length > 0
+            ? Buffer.from(b.xmlBase64, 'base64')
+            : Buffer.from(String(b.xmlText ?? ''), 'utf8');
         const out = ingestXmlUpload(handle, {
           originalFilename: filename,
-          xmlBuffer: Buffer.from(xmlText, 'utf8'),
+          xmlBuffer,
           sourceChannel: 'manual_upload',
         });
         broadcastUpdate('invoice_uploaded');

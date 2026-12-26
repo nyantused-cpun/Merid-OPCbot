@@ -228,7 +228,7 @@ export function buildExcelCompatibleCsv(
  */
 export function exportLocalHandoverPack(
   handle: BookHandle,
-  options?: { outDirName?: string },
+  options?: { outDirName?: string; actorKind?: 'human' | 'mcp_tool'; actorId?: string },
 ): HandoverPackResult {
   const folderName = (options?.outDirName ?? `handover_${new Date().toISOString().replaceAll(/[:.]/g, '-')}`).replace(
     /[^a-zA-Z0-9_-]/g,
@@ -443,8 +443,8 @@ export function exportLocalHandoverPack(
 
   writeAuditLog(handle, {
     eventType: 'handover_pack_exported',
-    actorKind: 'human',
-    actorId: 'local_operator',
+    actorKind: options?.actorKind ?? 'human',
+    actorId: options?.actorId ?? 'local_operator',
     targetType: 'export_pack',
     targetId: folderName,
     detail: { originalCount: copiedOriginals.length, csvCount: 6 },

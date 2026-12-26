@@ -351,6 +351,7 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
       <span class="brand-sub" id="companySub">正在加载本地账套…</span>
     </div>
     <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap">
+      <button type="button" class="btn btn-sm" id="btnCompanyProfile">公司档案</button>
       <button type="button" class="btn btn-sm" id="btnOpenTraces">AI 理解轨迹 <span class="badge" id="traceCountBadge" style="margin-left:2px">0</span></button>
       <button type="button" class="status-pill" id="liveStatus" style="margin-bottom:0" title="点击跳转到待老板确认清单">
         <span class="dot" id="liveDot"></span>
@@ -379,7 +380,10 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
   <section class="todo-hub clean" id="bossTodoHub" aria-label="待老板确认">
     <div class="todo-hub-head">
       <h2 class="todo-hub-title" id="bossTodoTitle">待老板确认（0 条）</h2>
-      <span class="meta">AI 已提前帮你填好全部内容，你只需看大白话确认结果，不用懂借贷分录</span>
+      <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+        <span class="meta">AI 已提前帮你填好全部内容，你只需看大白话确认结果，不用懂借贷分录</span>
+        <button type="button" class="btn btn-sm btn-ghost" id="btnToggleTodo">收起</button>
+      </div>
     </div>
     <div class="todo-list" id="bossTodoList"></div>
   </section>
@@ -456,6 +460,9 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
 
   <!-- TAB 3: EXPENSE POOL -->
   <section class="view" id="view-expense" role="tabpanel">
+    <div class="notice" id="profileMissingBanner" style="display:none">
+      <strong>尚未设置本公司开票抬头与税号：</strong>目前上传发票无法自动核对抬头是否一致，请先点击右上角「公司档案」补齐（10 秒搞定）。
+    </div>
     <div class="card" style="display:flex;flex-direction:column;gap:14px">
       <div class="card-header" style="margin-bottom:0">
         <h2 class="card-title">受控收票与发票池</h2>
@@ -556,6 +563,7 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
               <th>确认人</th>
               <th>状态</th>
               <th>专业分录（给代账/会计看）</th>
+              <th>操作</th>
             </tr>
           </thead>
           <tbody id="postedTableBody"></tbody>
@@ -590,6 +598,7 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
               <th>安全性</th>
               <th class="num">纸质票</th>
               <th>生成时间</th>
+              <th>导出与位置</th>
             </tr>
           </thead>
           <tbody id="archivesTableBody"></tbody>
@@ -629,6 +638,7 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
     bootstrap: null,
     selectedInvoices: new Set(),
     lastModalFocus: null,
+    todoCollapsed: false,
   };
 
   function esc(v) {
@@ -669,7 +679,59 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
   }
   document.querySelectorAll('.tab').forEach((b) => b.addEventListener('click', () => switchTab(b.dataset.tab)));
   document.getElementById('liveStatus').addEventListener('click', () => {
+    state.todoCollapsed = false;
+    document.getElementById('bossTodoList').style.display = 'flex';
+    document.getElementById('btnToggleTodo').textContent = '收起';
     document.getElementById('bossTodoHub').scrollIntoView({ behavior: 'smooth', block: 'start' });
+  });
+  document.getElementById('btnToggleTodo').addEventListener('click', () => {
+    state.todoCollapsed = !state.todoCollapsed;
+    document.getElementById('bossTodoList').style.display = state.todoCollapsed ? 'none' : 'flex';
+    document.getElementById('btnToggleTodo').textContent = state.todoCollapsed ? '展开' : '收起';
+  });
+  document.getElementById('btnCompanyProfile').addEventListener('click', () => {
+    const p = (state.bootstrap && state.bootstrap.profile) || {};
+    const today = new Date().toISOString().slice(0, 10);
+    openModal(
+      '公司档案与记账季度',
+      '<div class="field-row"><label>本公司全称（用于核对发票抬头）*</label><input id="pfName" type="text" value="' + esc(p.legal_name || '') + '" placeholder="如：示例一人科技有限公司"></div>'
+        + '<div class="inline-form">'
+        + '<div class="field-row"><label>纳税人识别号（税号）</label><input id="pfTax" type="text" value="' + esc(p.tax_id || '') + '"></div>'
+        + '<div class="field-row"><label>纳税人类型</label><select id="pfType"><option value="small_scale"' + (p.taxpayer_type !== 'general' ? ' selected' : '') + '>小规模纳税人</option><option value="general"' + (p.taxpayer_type === 'general' ? ' selected' : '') + '>一般纳税人</option></select></div>'
+        + '</div>'
+        + '<div class="sunken" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">'
+        + '<span class="meta">如需补建某个日期所在季度账期，点右侧一键创建：</span>'
+        + '<div style="display:flex;gap:6px"><input id="pfPeriodDate" type="date" value="' + today + '"><button type="button" class="btn btn-sm" id="btnEnsurePeriod">补建该季度</button></div>'
+        + '</div>',
+      '<button class="btn" data-cancel onclick="window.__closeModal()">取消</button>'
+        + '<button class="btn btn-primary" id="saveProfileBtn">保存公司档案</button>',
+      false
+    );
+    document.getElementById('btnEnsurePeriod').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/periods/ensure', {
+          method: 'POST',
+          body: JSON.stringify({ date: document.getElementById('pfPeriodDate').value }),
+        });
+        showToast('已就绪季度：' + res.period);
+        await refresh();
+      } catch (e) { showToast(e.message); }
+    });
+    document.getElementById('saveProfileBtn').addEventListener('click', async () => {
+      try {
+        await api('/api/company-profile', {
+          method: 'POST',
+          body: JSON.stringify({
+            legalName: document.getElementById('pfName').value,
+            taxId: document.getElementById('pfTax').value,
+            taxpayerType: document.getElementById('pfType').value,
+          }),
+        });
+        closeModal();
+        showToast('公司档案已保存，后续收票将自动核对抬头');
+        await refresh();
+      } catch (e) { showToast(e.message); }
+    });
   });
 
   function openDrawer(title, html) {
@@ -886,14 +948,24 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
       const b = (data.expenseBatches || []).find((x) => x.id === btn.dataset.reimburse);
       if (b) openReimburseModal(b, data);
     }));
-    root.querySelectorAll('[data-void-batch]').forEach((btn) => btn.addEventListener('click', async () => {
-      try {
-        await api('/api/human/expense-batches/' + encodeURIComponent(btn.dataset.voidBatch) + '/void', {
-          method: 'POST', body: JSON.stringify({ actorId: 'local_owner' }),
-        });
-        showToast('已放弃这个费用包，发票已释放');
-        await refresh();
-      } catch (e) { showToast(e.message); }
+    root.querySelectorAll('[data-void-batch]').forEach((btn) => btn.addEventListener('click', () => {
+      const bid = btn.dataset.voidBatch;
+      openModal(
+        '放弃这个费用包？',
+        '<div class="meta">放弃后这个费用包会被取消，里面的发票将重新释放回发票池，不会计入公司支出。</div>',
+        '<button class="btn" data-cancel onclick="window.__closeModal()">再想想</button>'
+          + '<button class="btn btn-danger" id="confirmVoidBatchBtn">确认放弃</button>'
+      );
+      document.getElementById('confirmVoidBatchBtn').addEventListener('click', async () => {
+        try {
+          await api('/api/human/expense-batches/' + encodeURIComponent(bid) + '/void', {
+            method: 'POST', body: JSON.stringify({ actorId: 'local_owner' }),
+          });
+          closeModal();
+          showToast('已放弃这个费用包，发票已释放');
+          await refresh();
+        } catch (e) { showToast(e.message); }
+      });
     }));
     root.querySelectorAll('[data-alloc-idx]').forEach((btn) => btn.addEventListener('click', async () => {
       const key = btn.dataset.allocIdx;
@@ -989,7 +1061,8 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
     const defaultPeriod = data.openPeriods[0]?.period || '2026-Q1';
     openModal(
       '确认算公司支出',
-      '<div class="sunken">'
+      (b.titleMismatchCount > 0 ? '<div class="notice"><strong>警告：</strong>这个费用包内有 ' + b.titleMismatchCount + ' 张发票购买方抬头与本公司不一致，请确认是否确实可报销！</div>' : '')
+        + '<div class="sunken">'
         + '<div class="bill-headline" style="margin-bottom:6px">这 ' + b.itemCount + ' 张发票共 ' + fmtMoney(b.totalIncTaxYuan) + '，算作「' + esc(b.partyName || '公司公共') + '」的项目成本并记公司支出</div>'
         + '<div class="bill-impact warn">点完后：会先生成一笔待确认记账单摆在顶部，由你最后点一次「确认记账」</div>'
         + '</div>'
@@ -1045,6 +1118,7 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
     dot.classList.toggle('pending', pendingTotal > 0);
     txt.textContent = pendingTotal > 0 ? '待老板确认 ' + pendingTotal + ' 条 · 实时同步' : '本地直连 127.0.0.1 · 全部已对齐';
 
+    document.getElementById('profileMissingBanner').style.display = prof ? 'none' : 'block';
     renderCrm(data);
     renderContracts(data);
     renderExpense(data);
@@ -1265,17 +1339,30 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
         await openContractDrawer(c.id);
       } catch (e) { showToast(e.message); }
     });
-    document.querySelectorAll('[data-fulfill]').forEach((b) => b.addEventListener('click', async () => {
+    document.querySelectorAll('[data-fulfill]').forEach((b) => b.addEventListener('click', () => {
+      const msId = b.dataset.fulfill;
       const today = new Date().toISOString().slice(0, 10);
-      try {
-        await api('/api/milestones/' + encodeURIComponent(b.dataset.fulfill) + '/fulfill', {
-          method: 'POST',
-          body: JSON.stringify({ fulfilledAt: today, taxObligationDate: today, evidenceRef: 'WEB-CONFIRM-' + today }),
-        });
-        showToast('已确认交付');
-        await refresh();
-        await openContractDrawer(c.id);
-      } catch (e) { showToast(e.message); }
+      openModal(
+        '确认这一期已交付',
+        '<div class="sunken"><div class="meta">确认交付后将记录交付日期与纳税义务参考日（不可直接撤销）。</div></div>'
+          + '<div class="field-row"><label>交付日期</label><input id="ffDate" type="date" value="' + today + '"></div>'
+          + '<div class="field-row"><label>验收凭证备注</label><input id="ffRef" type="text" value="WEB-CONFIRM-' + today + '"></div>',
+        '<button class="btn" data-cancel onclick="window.__closeModal()">再想想</button>'
+          + '<button class="btn btn-primary" id="confirmFulfillBtn">确认已交付</button>'
+      );
+      document.getElementById('confirmFulfillBtn').addEventListener('click', async () => {
+        try {
+          const dVal = document.getElementById('ffDate').value || today;
+          await api('/api/milestones/' + encodeURIComponent(msId) + '/fulfill', {
+            method: 'POST',
+            body: JSON.stringify({ fulfilledAt: dVal, taxObligationDate: dVal, evidenceRef: document.getElementById('ffRef').value.trim() || 'WEB-CONFIRM' }),
+          });
+          closeModal();
+          showToast('已确认交付');
+          await refresh();
+          await openContractDrawer(c.id);
+        } catch (e) { showToast(e.message); }
+      });
     }));
   }
 
@@ -1362,8 +1449,9 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
 
     const pBody = document.getElementById('postedTableBody');
     if (!data.postedEntries.length) {
-      pBody.innerHTML = '<tr><td colspan="5" class="empty">暂无已记入账本记录</td></tr>';
+      pBody.innerHTML = '<tr><td colspan="6" class="empty">暂无已记入账本记录</td></tr>';
     } else {
+      const openPeriodSet = new Set((data.openPeriods || []).map((p) => p.period));
       pBody.innerHTML = data.postedEntries.map((e) =>
         '<tr>'
         + '<td class="tnum" style="white-space:nowrap">' + esc(e.entryDate) + '</td>'
@@ -1371,8 +1459,46 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
         + '<td>' + esc(e.postedBy || '') + '</td>'
         + '<td><span class="badge badge-ok">已记账锁定</span></td>'
         + '<td>' + proEntryDetailsHtml(e) + '</td>'
+        + '<td>' + (openPeriodSet.has(e.period) && !e.reversalOfEntryId ? '<button class="btn btn-sm" data-reverse-entry="' + esc(e.entryId) + '" data-period="' + esc(e.period) + '" data-desc="' + esc(e.description) + '">冲销更正</button>' : '<span class="meta">—</span>') + '</td>'
         + '</tr>'
       ).join('');
+      pBody.querySelectorAll('[data-reverse-entry]').forEach((btn) => btn.addEventListener('click', () => {
+        const eid = btn.dataset.reverseEntry;
+        const per = btn.dataset.period;
+        const desc = btn.dataset.desc;
+        const today = new Date().toISOString().slice(0, 10);
+        openModal(
+          '冲销更正（全额撤回这笔记录）',
+          '<div class="notice"><strong>重要提示：</strong>会计冲正只撤回账本记录，<strong>不等于</strong>电子税务局开具红字发票；历史原记录仍保留备查。</div>'
+            + '<div class="sunken"><div class="meta">原记录：' + esc(desc) + '（' + esc(eid) + '）</div></div>'
+            + '<div class="field-row"><label>冲正原因 *</label><input id="revReason" type="text" placeholder="如：重复记账或金额录错"></div>'
+            + '<div class="inline-form">'
+            + '<div class="field-row"><label>冲正季度</label><input id="revPeriod" type="text" value="' + esc(per) + '"></div>'
+            + '<div class="field-row"><label>冲正日期</label><input id="revDate" type="date" value="' + today + '"></div>'
+            + '</div>',
+          '<button class="btn" data-cancel onclick="window.__closeModal()">再想想</button>'
+            + '<button class="btn btn-danger" id="confirmReverseBtn">确认冲销更正</button>'
+        );
+        document.getElementById('confirmReverseBtn').addEventListener('click', async () => {
+          const reason = document.getElementById('revReason').value.trim();
+          if (!reason) { showToast('请填写冲正原因'); return; }
+          try {
+            await api('/api/human/entries/reverse', {
+              method: 'POST',
+              body: JSON.stringify({
+                originalEntryId: eid,
+                reversalPeriod: document.getElementById('revPeriod').value.trim(),
+                reversalDate: document.getElementById('revDate').value,
+                reason,
+                actorId: 'local_owner',
+              }),
+            });
+            closeModal();
+            showToast('已完成全额冲销更正');
+            await refresh();
+          } catch (e) { showToast(e.message); }
+        });
+      }));
     }
 
     const latest = data.archives[0];
@@ -1396,7 +1522,7 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
 
     const arcBody = document.getElementById('archivesTableBody');
     if (!data.archives.length) {
-      arcBody.innerHTML = '<tr><td colspan="8" class="empty">尚未生成月度电子会计档案袋</td></tr>';
+      arcBody.innerHTML = '<tr><td colspan="9" class="empty">尚未生成月度电子会计档案袋</td></tr>';
     } else {
       arcBody.innerHTML = data.archives.map((a) =>
         '<tr>'
@@ -1408,6 +1534,10 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
         + '<td><span class="badge ' + (a.securityOk ? 'badge-ok' : 'badge-warn') + '">' + (a.securityOk ? '通过' : '待处理') + '</span></td>'
         + '<td class="num">' + a.paperInvoiceCount + '</td>'
         + '<td class="meta">' + esc(a.createdAt.slice(0, 16).replace('T', ' ')) + '</td>'
+        + '<td><div style="display:flex;gap:6px;flex-wrap:wrap">'
+        + '<a class="btn btn-sm" href="/api/archives/' + encodeURIComponent(a.id) + '/report" download>报告.md</a>'
+        + '<a class="btn btn-sm" href="/api/archives/' + encodeURIComponent(a.id) + '/manifest" download>清单.json</a>'
+        + '</div><div class="meta mono" title="' + esc(a.bundleDir || '') + '" style="max-width:200px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(a.bundleDir || '') + '</div></td>'
         + '</tr>'
       ).join('');
     }
@@ -1464,6 +1594,7 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
         + '<div class="field-row"><label>合同金额（元）*</label><input id="nctrAmt" type="text" placeholder="50000.00"></div>'
         + '<div class="field-row"><label>状态</label><select id="nctrStatus"><option value="draft">草稿</option><option value="signed">已签约</option></select></div>'
         + '</div>'
+        + '<div class="field-row"><label>首期交付里程碑名称（可选，留空自动按合同总额建 1 期）</label><input id="nctrMsTitle" type="text" placeholder="如：一期验收交付"></div>'
         + '<div class="field-row"><label>合同原文（供法务/知产提醒）</label><textarea id="nctrRaw" placeholder="粘贴合同文本，绝不外发"></textarea></div>',
       '<button class="btn" data-cancel onclick="window.__closeModal()">取消</button>'
         + '<button class="btn btn-primary" id="saveNewCtrBtn">保存合同</button>',
@@ -1471,14 +1602,17 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
     );
     document.getElementById('saveNewCtrBtn').addEventListener('click', async () => {
       try {
+        const amt = document.getElementById('nctrAmt').value;
+        const msTitle = document.getElementById('nctrMsTitle').value.trim();
         await api('/api/contracts', {
           method: 'POST',
           body: JSON.stringify({
             partyId: document.getElementById('nctrParty').value,
             title: document.getElementById('nctrTitle').value,
-            contractAmountYuan: document.getElementById('nctrAmt').value,
+            contractAmountYuan: amt,
             status: document.getElementById('nctrStatus').value,
             rawText: document.getElementById('nctrRaw').value,
+            milestones: [{ title: msTitle || '交付验收付款', amountYuan: amt }],
           }),
         });
         closeModal();
@@ -1500,11 +1634,15 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
     if (!files || !files.length) return;
     let ok = 0, warn = 0;
     for (const file of files) {
-      const text = await file.text();
+      // Read raw bytes -> base64 so UTF-8 BOM & original SHA-256 stay 100% intact!
+      const buf = new Uint8Array(await file.arrayBuffer());
+      let bin = '';
+      for (let i = 0; i < buf.length; i++) bin += String.fromCharCode(buf[i]);
+      const xmlBase64 = btoa(bin);
       try {
         const res = await api('/api/invoices/upload-xml', {
           method: 'POST',
-          body: JSON.stringify({ filename: file.name, xmlText: text }),
+          body: JSON.stringify({ filename: file.name, xmlBase64 }),
         });
         if (res.status === 'exception' || res.titleMismatch) warn++;
         else ok++;

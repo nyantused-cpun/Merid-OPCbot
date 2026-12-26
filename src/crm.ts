@@ -364,11 +364,9 @@ export function updateCustomerField(
       };
     }
 
-    // Enforce human > doc > ai lock!
+    // Enforce human > doc > ai lock (including explicitly cleared human fields!)
     if (
       lockedSource !== null &&
-      current !== null &&
-      current !== '' &&
       SOURCE_RANK[params.source] < SOURCE_RANK[lockedSource]
     ) {
       const timelineId = `ptl_${randomUUID().slice(0, 10)}`;
@@ -626,7 +624,9 @@ export function getCustomerProfitSummary(
               COALESCE(SUM(eb.total_inc_tax_cents), 0) AS inc_s
        FROM expense_batches eb
        LEFT JOIN contracts c ON c.id = eb.contract_id
+       LEFT JOIN journal_entries je ON je.id = eb.erp_entry_id
        WHERE eb.status = 'reimbursed'
+         AND je.status = 'posted'
          AND (eb.party_id = ? OR c.party_id = ?)`,
     )
     .get(partyId, partyId) as { cnt: bigint; ex_s: bigint; inc_s: bigint };

@@ -32,6 +32,8 @@ export interface CreateContractRichInput {
     recognitionRule: string;
     evidenceRequired: string;
   }>;
+  actorKind?: 'human' | 'mcp_tool';
+  actorId?: string;
 }
 
 export function createContractWithMilestones(
@@ -91,8 +93,8 @@ export function createContractWithMilestones(
 
     writeAuditLog(handle, {
       eventType: 'contract_created',
-      actorKind: 'human',
-      actorId: 'local_operator',
+      actorKind: input.actorKind ?? 'human',
+      actorId: input.actorId ?? 'local_operator',
       targetType: 'contract',
       targetId: id,
       detail: { status: input.status ?? 'draft', milestoneCount: input.milestones?.length ?? 0 },

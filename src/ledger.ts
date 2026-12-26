@@ -129,6 +129,29 @@ export function ensureAccountingPeriod(
   });
 }
 
+/**
+ * Ensures the quarterly accounting period (`YYYY-Qn`) covering `isoDate` exists.
+ * Prevents fresh-book first-run foreign-key failures on today's date.
+ */
+export function ensureQuarterPeriodForDate(
+  handle: BookHandle,
+  isoDate: string,
+): { period: string; startDate: string; endDate: string } {
+  const m = /^(\d{4})-(\d{2})-\d{2}$/.exec(isoDate);
+  const now = new Date();
+  const year = m ? Number(m[1]) : now.getFullYear();
+  const month = m ? Number(m[2]) : now.getMonth() + 1;
+  const q = Math.floor((month - 1) / 3) + 1;
+  const startMonth = (q - 1) * 3 + 1;
+  const endMonth = startMonth + 2;
+  const lastDay = new Date(Date.UTC(year, endMonth, 0)).getUTCDate();
+  const period = `${year}-Q${q}`;
+  const startDate = `${year}-${String(startMonth).padStart(2, '0')}-01`;
+  const endDate = `${year}-${String(endMonth).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+  ensureAccountingPeriod(handle, period, startDate, endDate);
+  return { period, startDate, endDate };
+}
+
 export function upsertCompanyProfile(
   handle: BookHandle,
   profile: {

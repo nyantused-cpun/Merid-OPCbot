@@ -322,36 +322,44 @@ function normalizeRateString(raw: string): string {
 function parseCompatEInvoiceXml(root: XmlNode): ParsedEInvoice {
   const eiInfo =
     findFirstChild(root, ['EInvoiceData', 'Header', 'Fpxx', 'EI', 'InvoiceHeader']) ?? root;
-  const sellerInfo = findFirstChild(eiInfo, ['SellerInformation', 'Seller', 'Xsf', 'SellerInfo']) ??
-    findFirstChild(root, ['SellerInformation', 'Seller', 'Xsf', 'SellerInfo']);
-  const buyerInfo = findFirstChild(eiInfo, ['BuyerInformation', 'Buyer', 'Gmf', 'BuyerInfo']) ??
-    findFirstChild(root, ['BuyerInformation', 'Buyer', 'Gmf', 'BuyerInfo']);
+  // Support BOTH nested (<Header><BasicInformation>...) AND sibling (<Header/> <BasicInformation/>) hierarchies!
   const basicInfo =
-    findFirstChild(eiInfo, ['BasicInformation', 'TaxSupervisionInfo', 'BasicInfo']) ?? eiInfo;
+    findFirstChild(eiInfo, ['BasicInformation', 'TaxSupervisionInfo', 'BasicInfo']) ??
+    findFirstChild(root, ['BasicInformation', 'TaxSupervisionInfo', 'BasicInfo']) ??
+    eiInfo;
+  const sellerInfo =
+    findFirstChild(eiInfo, ['SellerInformation', 'Seller', 'Xsf', 'SellerInfo']) ??
+    findFirstChild(root, ['SellerInformation', 'Seller', 'Xsf', 'SellerInfo']);
+  const buyerInfo =
+    findFirstChild(eiInfo, ['BuyerInformation', 'Buyer', 'Gmf', 'BuyerInfo']) ??
+    findFirstChild(root, ['BuyerInformation', 'Buyer', 'Gmf', 'BuyerInfo']);
+  const superInfo =
+    findFirstChild(eiInfo, ['TaxSupervisionInfo']) ??
+    findFirstChild(root, ['TaxSupervisionInfo']);
 
-  const invoiceNo =
-    findChildText(basicInfo, ['EIid', 'InvoiceNumber', 'InvoiceNo', 'Fphm', 'DigitalInvoiceNo']) ??
-    findChildText(eiInfo, ['EIid', 'InvoiceNumber', 'InvoiceNo', 'Fphm', 'DigitalInvoiceNo']) ??
-    findChildText(root, ['EIid', 'InvoiceNumber', 'InvoiceNo', 'Fphm']);
+  const searchNodes = [basicInfo, superInfo, eiInfo, root].filter((n): n is XmlNode => Boolean(n));
+  const findAny = (aliases: readonly string[]) => {
+    for (const n of searchNodes) {
+      const v = findChildText(n, aliases);
+      if (v !== undefined) return v;
+    }
+    return undefined;
+  };
+
+  const invoiceNo = findAny(['EIid', 'InvoiceNumber', 'InvoiceNo', 'Fphm', 'DigitalInvoiceNo']);
   if (!invoiceNo || !/^[0-9A-Za-z-]{6,32}$/.test(invoiceNo)) {
     throw new XmlSecurityError(`missing or invalid compatible InvoiceNo: "${invoiceNo ?? ''}"`);
   }
 
-  const rawDate =
-    findChildText(basicInfo, ['IssueTime', 'IssueDate', 'Kprq', 'InvoiceDate']) ??
-    findChildText(eiInfo, ['IssueTime', 'IssueDate', 'Kprq', 'InvoiceDate']) ??
-    findChildText(root, ['IssueTime', 'IssueDate', 'Kprq']);
+  const rawDate = findAny(['IssueTime', 'IssueDate', 'Kprq', 'InvoiceDate']);
   const issueDate = rawDate ? normalizeDateString(rawDate) : '';
   if (!/^\d{4}-\d{2}-\d{2}$/.test(issueDate)) {
     throw new XmlSecurityError(`missing or invalid compatible IssueDate: "${rawDate ?? ''}"`);
   }
 
-  const rawDir = (findChildText(eiInfo, ['Direction', 'Dir']) ?? 'in').toLowerCase();
-  const rawKind = (
-    findChildText(basicInfo, ['GeneralOrSpecialVAT', 'InvoiceKind', 'Fplx']) ??
-    findChildText(eiInfo, ['InvoiceKind', 'Fplx']) ??
-    'normal'
-  ).toLowerCase();
+  const explicitDir = findAny(['Direction', 'Dir']);
+  const rawDir = (explicitDir ?? '').toLowerCase();
+  const rawKind = (findAny(['GeneralOrSpecialVAT', 'InvoiceKind', 'Fplx']) ?? 'normal').toLowerCase();
 
   let invoiceKind: ParsedEInvoice['invoiceKind'] = 'normal';
   if (rawKind.includes('red') && rawKind.includes('spec')) invoiceKind = 'red_special';
@@ -367,34 +375,28 @@ function parseCompatEInvoiceXml(root: XmlNode): ParsedEInvoice {
 
   const sellerName =
     (sellerInfo ? findChildText(sellerInfo, ['SellerName', 'Name', 'XsfMc', 'Mc']) : undefined) ??
-    findChildText(eiInfo, ['SellerName', 'XsfMc']) ??
+    findAny(['SellerName', 'XsfMc']) ??
     '';
   const sellerTaxId =
     (sellerInfo ? findChildText(sellerInfo, ['SellerIdNum', 'TaxId', 'XsfNsrsbh', 'Nsrsbh']) : undefined) ??
-    findChildText(eiInfo, ['SellerIdNum', 'XsfNsrsbh']) ??
+    findAny(['SellerIdNum', 'XsfNsrsbh']) ??
     '';
   const buyerName =
     (buyerInfo ? findChildText(buyerInfo, ['BuyerName', 'Name', 'GmfMc', 'Mc']) : undefined) ??
-    findChildText(eiInfo, ['BuyerName', 'GmfMc']) ??
+    findAny(['BuyerName', 'GmfMc']) ??
     '';
   const buyerTaxId =
     (buyerInfo ? findChildText(buyerInfo, ['BuyerIdNum', 'TaxId', 'GmfNsrsbh', 'Nsrsbh']) : undefined) ??
-    findChildText(eiInfo, ['BuyerIdNum', 'GmfNsrsbh']) ??
+    findAny(['BuyerIdNum', 'GmfNsrsbh']) ??
     '';
 
   if (!sellerName || !buyerName) {
     throw new XmlSecurityError('compatible XML missing Seller/Buyer name');
   }
 
-  const totalExStr =
-    findChildText(basicInfo, ['TotalAmWithoutTax', 'AmountExTax', 'Hjje']) ??
-    findChildText(eiInfo, ['TotalAmWithoutTax', 'AmountExTax', 'Hjje']);
-  const totalTaxStr =
-    findChildText(basicInfo, ['TotalTaxAm', 'TaxAmount', 'Hjse']) ??
-    findChildText(eiInfo, ['TotalTaxAm', 'TaxAmount', 'Hjse']);
-  const totalIncStr =
-    findChildText(basicInfo, ['TotalTax-includedAmount', 'TotalTaxIncludedAmount', 'AmountIncTax', 'Jshj']) ??
-    findChildText(eiInfo, ['TotalTax-includedAmount', 'TotalTaxIncludedAmount', 'AmountIncTax', 'Jshj']);
+  const totalExStr = findAny(['TotalAmWithoutTax', 'AmountExTax', 'Hjje']);
+  const totalTaxStr = findAny(['TotalTaxAm', 'TaxAmount', 'Hjse']);
+  const totalIncStr = findAny(['TotalTax-includedAmount', 'TotalTaxIncludedAmount', 'AmountIncTax', 'Jshj']);
 
   if (!totalExStr || !totalTaxStr || !totalIncStr) {
     throw new XmlSecurityError('compatible XML missing total ex-tax / tax / inc-tax fields');
@@ -408,7 +410,9 @@ function parseCompatEInvoiceXml(root: XmlNode): ParsedEInvoice {
   }
 
   const itemsContainer =
-    findFirstChild(eiInfo, ['IssuItemInformationList', 'Items', 'Mxs', 'LineItems']) ?? eiInfo;
+    findFirstChild(eiInfo, ['IssuItemInformationList', 'Items', 'Mxs', 'LineItems']) ??
+    findFirstChild(root, ['IssuItemInformationList', 'Items', 'Mxs', 'LineItems']) ??
+    eiInfo;
   const itemNodes = itemsContainer.children.filter((c) => {
     const ln = localTagName(c.tag).toLowerCase();
     return ln === 'issuiteminformation' || ln === 'item' || ln === 'mx' || ln === 'lineitem';
@@ -758,36 +762,54 @@ function normalizeCompanyName(s: string): string {
 }
 
 /**
- * Compares invoice buyer title/taxId against the book's company_profile.
- * Only flags mismatch for incoming expense invoices ('einvoice_in') when profile is configured.
+ * Compares invoice seller/buyer title & taxId against the book's company_profile.
+ * Also corrects docType direction for compatible XMLs lacking an explicit <Direction> tag:
+ * if seller matches our company profile, classify as 'einvoice_out' so it cannot be reimbursed as expense!
  */
-function checkBuyerTitleMismatch(
+function reconcileDirectionAndTitle(
   handle: BookHandle,
   parsed: ParsedEInvoice,
-): { mismatch: boolean; reason: string | null } {
-  if (parsed.docType !== 'einvoice_in') {
-    return { mismatch: false, reason: null };
-  }
+): { docType: ParsedEInvoice['docType']; mismatch: boolean; reason: string | null; profileMissing: boolean } {
   const profile = handle.db
     .prepare(`SELECT legal_name, tax_id FROM company_profile WHERE book_id = ?`)
     .get(handle.bookId) as { legal_name: string; tax_id: string | null } | undefined;
   if (!profile) {
-    return { mismatch: false, reason: null };
+    return { docType: parsed.docType, mismatch: false, reason: null, profileMissing: true };
+  }
+
+  const companyNorm = normalizeCompanyName(profile.legal_name);
+  const companyTax = profile.tax_id?.trim().toUpperCase() || '';
+  const sellerMatches =
+    (companyTax && parsed.sellerTaxId.trim().toUpperCase() === companyTax) ||
+    normalizeCompanyName(parsed.sellerName) === companyNorm;
+  const buyerMatches =
+    (companyTax && parsed.buyerTaxId.trim().toUpperCase() === companyTax) ||
+    normalizeCompanyName(parsed.buyerName) === companyNorm;
+
+  // Auto-detect outgoing invoices for compatible XMLs where seller is ourselves
+  let docType = parsed.docType;
+  if (
+    parsed.specVersion === COMPAT_EINVOICE_XML_SPEC &&
+    docType === 'einvoice_in' &&
+    sellerMatches &&
+    !buyerMatches
+  ) {
+    docType = 'einvoice_out';
+  }
+
+  if (docType !== 'einvoice_in') {
+    return { docType, mismatch: false, reason: null, profileMissing: false };
   }
   const reasons: string[] = [];
-  if (normalizeCompanyName(parsed.buyerName) !== normalizeCompanyName(profile.legal_name)) {
+  if (normalizeCompanyName(parsed.buyerName) !== companyNorm) {
     reasons.push(`抬头不符：票面购买方「${parsed.buyerName}」≠ 本主体「${profile.legal_name}」`);
   }
-  if (
-    profile.tax_id &&
-    parsed.buyerTaxId &&
-    parsed.buyerTaxId.trim().toUpperCase() !== profile.tax_id.trim().toUpperCase()
-  ) {
+  if (companyTax && parsed.buyerTaxId && parsed.buyerTaxId.trim().toUpperCase() !== companyTax) {
     reasons.push(`税号不符：票面购买方税号与本主体档案不一致`);
   }
   return reasons.length > 0
-    ? { mismatch: true, reason: reasons.join('；') }
-    : { mismatch: false, reason: null };
+    ? { docType, mismatch: true, reason: reasons.join('；'), profileMissing: false }
+    : { docType, mismatch: false, reason: null, profileMissing: false };
 }
 
 /**
@@ -924,17 +946,22 @@ export function ingestEInvoiceByImportId(
   const now = new Date().toISOString();
 
   return withWriteTransaction(handle.db, () => {
+    const titleCheck = reconcileDirectionAndTitle(handle, parsed);
+    const effectiveDocType = titleCheck.docType;
+
+    // Cross-channel hard dedup: match invoice number across ALL doc_types (blocks XML + paper double entry!)
     const existing = handle.db
       .prepare(
-        `SELECT id, content_hash, status FROM documents
-         WHERE doc_type = ? AND dedup_namespace = 'cn_einvoice_no' AND dedup_key = ?`,
+        `SELECT id, doc_type, content_hash, status FROM documents
+         WHERE dedup_namespace = 'cn_einvoice_no' AND dedup_key = ?
+         LIMIT 1`,
       )
-      .get(parsed.docType, parsed.invoiceNo) as
-      | { id: string; content_hash: string; status: 'ingested' | 'matched' | 'exception' }
+      .get(parsed.invoiceNo) as
+      | { id: string; doc_type: string; content_hash: string; status: 'ingested' | 'matched' | 'exception' }
       | undefined;
 
     if (existing) {
-      if (existing.content_hash !== contentHash) {
+      if (existing.doc_type !== effectiveDocType || existing.content_hash !== contentHash) {
         const reason = `同票号 ${parsed.invoiceNo} 出现不同内容（金额/税额/明细冲突），禁止自动合并或覆盖，已转入人工复核队列`;
         handle.db
           .prepare(`UPDATE documents SET status = 'exception', exception_reason = ? WHERE id = ?`)
@@ -1013,8 +1040,6 @@ export function ingestEInvoiceByImportId(
       buyerName: parsed.buyerName,
     });
 
-    const titleCheck = checkBuyerTitleMismatch(handle, parsed);
-
     handle.db
       .prepare(
         `INSERT INTO documents (
@@ -1032,7 +1057,7 @@ export function ingestEInvoiceByImportId(
         params.contractId ?? null,
         params.milestoneId ?? null,
         params.partyId ?? null,
-        parsed.docType,
+        effectiveDocType,
         parsed.invoiceNo,
         parsed.invoiceNo,
         parsed.invoiceKind,
@@ -1114,7 +1139,9 @@ export function ingestEInvoiceByImportId(
       usageConfirmStatus: 'not_confirmed',
       notice: titleCheck.mismatch
         ? `抬头预警：${titleCheck.reason}。解析成功不等于查验真伪或已入账。`
-        : '解析成功不等于票据已查验真伪、可抵扣或已入账；查验与用途确认须另行通过官方渠道核实并记录。',
+        : titleCheck.profileMissing
+          ? '提示：尚未设置本公司开票抬头与税号，本次未执行抬头核对，请点击顶栏「公司档案」补齐。'
+          : '解析成功不等于票据已查验真伪、可抵扣或已入账；查验与用途确认须另行通过官方渠道核实并记录。',
     };
   });
 }

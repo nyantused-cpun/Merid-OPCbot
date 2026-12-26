@@ -544,4 +544,201 @@ describe('SYZ-541 Full Edition: CRM, Contracts, Expense Pool, Archive, Security 
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('ZCode rework regressions: cross-channel dedup, red-invoice guard, Header-sibling XML, seller auto-direction, human-cleared lock, BOM SHA-256, period guard & MCP audit actor', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'opcbot-rework-'));
+    const book = openBook(dir);
+    try {
+      seedDefaultAccounts(book);
+      // 1. Missing company_profile warns clearly instead of silent skip
+      const cloudXml = readFileSync(path.join(FIXTURES_DIR, 'synthetic-einvoice-expense-cloud.xml'));
+      const noProfileRes = ingestXmlUpload(book, {
+        originalFilename: 'cloud-noprofile.xml',
+        xmlBuffer: cloudXml,
+        sourceChannel: 'manual_upload',
+      });
+      assert.match(noProfileRes.notice, /尚未设置本公司开票抬头与税号/);
+
+      // 2. Cross-channel dedup: paper entry with same invoice number MUST be blocked
+      assert.throws(
+        () =>
+          recordManualPaperExpenseInvoice(book, {
+            invoiceNo: '26312000000000002088',
+            issueDate: '2026-02-12',
+            sellerName: '重复测试',
+            buyerName: '示例一人科技有限公司（合成演示主体）',
+            amountExTaxCents: 300000n,
+            taxCents: 18000n,
+          }),
+        /跨通道重复登记/,
+      );
+
+      // Set company profile for direction & title tests
+      upsertCompanyProfile(book, {
+        legalName: '示例一人科技有限公司（合成演示主体）',
+        taxId: '91000000DEMO0001X1',
+        taxpayerType: 'small_scale',
+        filingCycle: 'quarterly',
+      });
+
+      // 3. Header-sibling XML (BasicInformation sibling of Header) + seller-matches-company auto-direction -> einvoice_out
+      const siblingXml = `<?xml version="1.0" encoding="UTF-8"?>
+<EInvoiceData>
+  <Header><EIid>26318888000000007777</EIid></Header>
+  <BasicInformation>
+    <IssueTime>2026-12-20 12:00:00</IssueTime>
+    <GeneralOrSpecialVAT>普通发票</GeneralOrSpecialVAT>
+    <TotalAmWithoutTax>200.00</TotalAmWithoutTax>
+    <TotalTaxAm>2.00</TotalTaxAm>
+    <TotalTax-includedAmount>202.00</TotalTax-includedAmount>
+  </BasicInformation>
+  <SellerInformation>
+    <SellerName>示例一人科技有限公司（合成演示主体）</SellerName>
+    <SellerIdNum>91000000DEMO0001X1</SellerIdNum>
+  </SellerInformation>
+  <BuyerInformation>
+    <BuyerName>某客户公司</BuyerName>
+    <BuyerIdNum>91000000CUST0001X1</BuyerIdNum>
+  </BuyerInformation>
+</EInvoiceData>`;
+      const parsedSib = parseWhitelistedEInvoiceXml(siblingXml);
+      assert.equal(parsedSib.invoiceNo, '26318888000000007777');
+      assert.equal(parsedSib.issueDate, '2026-12-20');
+      const sibIngest = ingestXmlUpload(book, {
+        originalFilename: 'sibling.xml',
+        xmlBuffer: Buffer.from(siblingXml, 'utf8'),
+        sourceChannel: 'manual_upload',
+      });
+      const sibDoc = book.db.prepare(`SELECT doc_type FROM documents WHERE id = ?`).get(sibIngest.documentId) as { doc_type: string };
+      assert.equal(sibDoc.doc_type, 'einvoice_out');
+
+      // 4. Red invoice blocked from expense batch whitelist
+      const redXml = `<?xml version="1.0" encoding="UTF-8"?>
+<EInvoice>
+  <SpecVersion>CN-EINV-XML-V1</SpecVersion>
+  <InvoiceNo>26318888000000006666</InvoiceNo>
+  <Direction>in</Direction>
+  <InvoiceKind>red_normal</InvoiceKind>
+  <RelatedBlueInvoiceNo>26312000000000002088</RelatedBlueInvoiceNo>
+  <IssueDate>2026-12-21</IssueDate>
+  <Currency>CNY</Currency>
+  <Seller><Name>供应商</Name><TaxId>91000000SUPP0001X1</TaxId></Seller>
+  <Buyer><Name>示例一人科技有限公司（合成演示主体）</Name><TaxId>91000000DEMO0001X1</TaxId></Buyer>
+  <Totals><AmountExTax>-100.00</AmountExTax><TaxAmount>-6.00</TaxAmount><AmountIncTax>-106.00</AmountIncTax></Totals>
+  <Items><Item><Name>服务冲红</Name><AmountExTax>-100.00</AmountExTax><TaxRate>0.06</TaxRate><TaxAmount>-6.00</TaxAmount><AmountIncTax>-106.00</AmountIncTax><TaxTreatment>taxable</TaxTreatment></Item></Items>
+</EInvoice>`;
+      const redIngest = ingestXmlUpload(book, {
+        originalFilename: 'red.xml',
+        xmlBuffer: Buffer.from(redXml, 'utf8'),
+        sourceChannel: 'manual_upload',
+      });
+      assert.throws(
+        () => createExpenseBatchDraft(book, { title: '红票误报', documentIds: [redIngest.documentId] }),
+        /不允许作为报销费用/,
+      );
+
+      // 5. Reimburse date/period pre-validation returns clear Chinese error & keeps batch draft!
+      ensureAccountingPeriod(book, '2026-Q1', '2026-01-01', '2026-03-31');
+      const batch = createExpenseBatchDraft(book, {
+        title: '跨季测试费用包',
+        documentIds: [noProfileRes.documentId],
+      });
+      const confirm = issueHumanConfirmation({
+        actorId: 'owner',
+        authContext: 'human_test_harness',
+        expectedDraftVersion: 1n,
+      });
+      assert.throws(
+        () => reimburseExpenseBatchHuman(book, { batchId: batch.batchId, period: '2026-Q1', entryDate: '2026-12-26' }, confirm),
+        /不在所选期间/,
+      );
+      const batchRow = book.db.prepare(`SELECT status FROM expense_batches WHERE id = ?`).get(batch.batchId) as { status: string };
+      assert.equal(batchRow.status, 'draft');
+
+      // 6. Human-cleared field stays locked against AI overwrite
+      const p1 = createCustomer(book, { name: '清空锁测试客户', contactPhone: '13900001111', source: 'human' });
+      updateCustomerField(book, { partyId: p1, fieldName: 'contact_phone', value: '', source: 'human' });
+      const aiWrite = updateCustomerField(book, { partyId: p1, fieldName: 'contact_phone', value: '13899990000', source: 'ai' });
+      assert.equal(aiWrite.relation, 'conflict');
+      assert.equal(aiWrite.applied, false);
+
+      // 7. MCP contract_create_draft records actor_kind = 'mcp_tool'
+      const mcpCtr = handleMcpToolCall(book, 'contract_create_draft', {
+        party_id: p1,
+        title: 'MCP 合同',
+        contract_amount_yuan: '5000.00',
+        milestones: [{ title: '一期', amount_yuan: '5000.00' }],
+      }) as { contractId: string };
+      const ctrLog = book.db
+        .prepare(`SELECT actor_kind, actor_id FROM audit_log WHERE event_type = 'contract_created' AND target_id = ?`)
+        .get(mcpCtr.contractId) as { actor_kind: string; actor_id: string };
+      assert.equal(ctrLog.actor_kind, 'mcp_tool');
+      assert.equal(ctrLog.actor_id, 'mcp_stdio');
+
+      // 8. UI server: favicon 204, Sec-Fetch-Site cross-site 403, BOM base64 byte-exact upload!
+      const srv = await startUiServer({ dataDir: dir, port: 0, openBrowser: false });
+      try {
+        const bomXml = Buffer.concat([
+          Buffer.from([0xef, 0xbb, 0xbf]),
+          Buffer.from(
+            readFileSync(path.join(FIXTURES_DIR, 'synthetic-einvoice-mismatch-title.xml'), 'utf8'),
+            'utf8',
+          ),
+        ]);
+        const doReq = (pathStr: string, method: string, headers: Record<string, string>, body?: string) =>
+          new Promise<{ status: number; body: string }>((resolve, reject) => {
+            const r = http.request({ hostname: '127.0.0.1', port: srv.port, path: pathStr, method, headers }, (res) => {
+              let data = '';
+              res.on('data', (c) => (data += c));
+              res.on('end', () => resolve({ status: res.statusCode ?? 0, body: data }));
+            });
+            r.on('error', reject);
+            if (body) r.write(body);
+            r.end();
+          });
+
+        const fav = await doReq('/favicon.ico', 'GET', { Host: `127.0.0.1:${srv.port}` });
+        assert.equal(fav.status, 204);
+
+        const crossSite = await doReq(
+          '/api/customers',
+          'POST',
+          {
+            Host: `127.0.0.1:${srv.port}`,
+            'Sec-Fetch-Site': 'cross-site',
+            'X-OPC-CSRF': srv.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          JSON.stringify({ name: 'bad' }),
+        );
+        assert.equal(crossSite.status, 403);
+
+        const up = await doReq(
+          '/api/invoices/upload-xml',
+          'POST',
+          {
+            Host: `127.0.0.1:${srv.port}`,
+            Origin: `http://127.0.0.1:${srv.port}`,
+            'X-OPC-CSRF': srv.csrfToken,
+            'Content-Type': 'application/json',
+          },
+          JSON.stringify({ filename: 'bom.xml', xmlBase64: bomXml.toString('base64') }),
+        );
+        assert.equal(up.status, 200);
+        const upJson = JSON.parse(up.body) as { sha256: string; documentId: string };
+        const { createHash } = await import('node:crypto');
+        assert.equal(upJson.sha256, createHash('sha256').update(bomXml).digest('hex'));
+
+        // UI Shift-Left contract check: plain-language preview & collapsed details
+        const html = await doReq('/', 'GET', { Host: `127.0.0.1:${srv.port}` });
+        assert.match(html.body, /点完后/);
+        assert.match(html.body, /<details class="pro-details">/);
+      } finally {
+        await srv.close();
+      }
+    } finally {
+      book.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });
