@@ -164,7 +164,7 @@ body{
 .search-quiet:focus{outline:none;border-bottom-color:var(--ink);box-shadow:none}
 
 /* Inputs inside modals / drawers / inline batch bar */
-input[type="text"],input[type="date"],input[type="month"],input[type="number"],select,textarea{
+input[type="text"],input[type="password"],input[type="date"],input[type="month"],input[type="number"],select,textarea{
   appearance:none;background:var(--surface);color:var(--ink);
   font-family:var(--font-sans);font-size:13px;line-height:20px;
   padding:7px 10px;border-radius:var(--r-sm);
@@ -232,7 +232,20 @@ input[type="checkbox"]{accent-color:var(--ink);width:15px;height:15px;cursor:poi
 .data-table tbody tr:last-child td{border-bottom:1px solid var(--line)}
 .data-table tbody tr.clickable{cursor:pointer;transition:background 100ms}
 .data-table tbody tr.clickable:hover{background:var(--hover)}
+.data-table tbody tr.row-blocked{background:rgba(168,56,75,0.045)}
+.data-table tbody tr.row-blocked:hover{background:rgba(168,56,75,0.08)}
 .data-table tbody tr.withdrawn{opacity:0.5}
+.copy-row{
+  display:flex;align-items:center;justify-content:space-between;gap:10px;
+  padding:8px 12px;border-radius:var(--r-sm);background:var(--paper);
+  border:1px solid var(--line);
+}
+.copy-row-meta{display:flex;flex-direction:column;gap:2px;min-width:0}
+.copy-row-val{font-family:var(--font-mono);font-size:13px;font-weight:600;color:var(--ink);overflow-wrap:anywhere}
+.btn-ok-solid{background:var(--ok);color:#FFF;border-color:var(--ok)}
+.btn-ok-solid:hover{background:#225537;border-color:#225537}
+.btn-bad-solid{background:var(--bad);color:#FFF;border-color:var(--bad)}
+.btn-bad-solid:hover{background:#8E2E3E;border-color:#8E2E3E}
 .data-table tbody td:first-child,.data-table thead th:first-child{padding-left:6px}
 .data-table tbody td:last-child,.data-table thead th:last-child{padding-right:6px}
 .empty{padding:40px 16px;text-align:center;color:var(--text-3);font-size:13px;border-bottom:1px solid var(--line)}
@@ -466,7 +479,12 @@ input[type="checkbox"]{accent-color:var(--ink);width:15px;height:15px;cursor:poi
     </div>
 
     <div class="section-bar" style="padding-top:22px">
-      <h2 class="section-title">发票池</h2>
+      <div class="bar-left">
+        <h2 class="section-title">发票池</h2>
+      </div>
+      <div class="bar-right">
+        <button type="button" class="btn btn-sm" id="btnVerifierSettings">查验通道 <span id="verifierModeTag" class="muted" style="font-size:12px"></span></button>
+      </div>
     </div>
     <table class="data-table">
       <colgroup>
@@ -905,10 +923,20 @@ input[type="checkbox"]{accent-color:var(--ink);width:15px;height:15px;cursor:poi
     const latest = data.archives && data.archives[0];
     const nowMonth = new Date().toISOString().slice(0, 7);
     const defaultMonth = (latest && latest.archiveMonth) || nowMonth;
+    const latestAuthLevel = latest && latest.report && latest.report.authenticity && latest.report.authenticity.verificationLevel;
+    const latestAuthPill = latestAuthLevel === 'verified_full'
+      ? '<span class="pill pill-ok">通过（已验真）</span>'
+      : latestAuthLevel === 'hash_only'
+        ? '<span class="pill">仅SHA-256</span>'
+        : '<span class="pill ' + (latest && latest.authenticityOk ? 'pill-ok' : 'pill-bad') + '">' + (latest && latest.authenticityOk ? '通过' : '异常') + '</span>';
+    const latestAuthDetail = (latest && latest.report && latest.report.authenticity && latest.report.authenticity.detail) || '';
+    const latestReceiptsCount = (latest && latest.report && latest.report.counts && latest.report.counts.verificationReceipts) || 0;
     const latestHtml = latest
       ? '<div class="soft-panel">'
-        + '<div style="display:flex;justify-content:space-between;align-items:center"><strong style="font-size:13px">最近归档：' + esc(latest.archiveMonth) + '</strong><span class="muted tnum">' + esc(fmtLocalTime(latest.createdAt)) + '</span></div>'
-        + '<div class="prop-row"><span>真实性（防篡改哈希）</span><span class="pill ' + (latest.authenticityOk ? 'pill-ok' : 'pill-bad') + '">' + (latest.authenticityOk ? '通过' : '异常') + '</span></div>'
+        + '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px"><strong style="font-size:13px">最近归档：' + esc(latest.archiveMonth) + '</strong><span class="muted tnum">' + esc(fmtLocalTime(latest.createdAt)) + '</span></div>'
+        + '<div class="muted mono" style="font-size:11.5px">目录：' + esc(latest.relativeDir || latest.bundleDir || 'archives') + (latestReceiptsCount > 0 ? ' · 已纳脱敏回执 ' + latestReceiptsCount + ' 条' : '') + '</div>'
+        + '<div class="prop-row"><span>真实性（来源查验 + 哈希）</span>' + latestAuthPill + '</div>'
+        + (latestAuthDetail ? '<div class="muted" style="font-size:12px;margin-top:-4px">' + esc(latestAuthDetail) + '</div>' : '')
         + '<div class="prop-row"><span>完整性（票据与审签）</span><span class="pill ' + (latest.integrityOk ? 'pill-ok' : 'pill-bad') + '">' + (latest.integrityOk ? '通过' : '待补齐') + '</span></div>'
         + '<div class="prop-row"><span>可用性（文件可读）</span><span class="pill ' + (latest.usabilityOk ? 'pill-ok' : 'pill-bad') + '">' + (latest.usabilityOk ? '通过' : '异常') + '</span></div>'
         + '<div class="prop-row"><span>安全性（防重与锁账）</span><span class="pill ' + (latest.securityOk ? 'pill-ok' : 'pill-bad') + '">' + (latest.securityOk ? '通过' : '待处理') + '</span></div>'
@@ -919,14 +947,20 @@ input[type="checkbox"]{accent-color:var(--ink);width:15px;height:15px;cursor:poi
         + '</div>'
       : '<div class="muted">尚未生成月度档案袋</div>';
 
-    const histRows = (data.archives || []).slice(0, 8).map((a) =>
-      '<tr>'
+    const histRows = (data.archives || []).slice(0, 8).map((a) => {
+      const vl = a.report && a.report.authenticity && a.report.authenticity.verificationLevel;
+      const authCell = vl === 'verified_full'
+        ? '<span class="pill pill-ok">通过（已验真）</span>'
+        : vl === 'hash_only'
+          ? '<span class="pill">仅SHA-256</span>'
+          : '<span class="pill ' + (a.authenticityOk ? 'pill-ok' : 'pill-bad') + '">' + (a.authenticityOk ? '通过' : '异常') + '</span>';
+      return '<tr>'
       + '<td class="tnum">' + esc(a.archiveMonth) + '</td>'
-      + '<td>' + (a.authenticityOk && a.integrityOk && a.usabilityOk && a.securityOk ? '<span class="pill pill-ok">四性通过</span>' : '<span class="pill pill-bad">待补齐</span>') + '</td>'
-      + '<td class="num">' + a.paperInvoiceCount + ' 张纸票</td>'
+      + '<td>' + authCell + '</td>'
+      + '<td class="muted mono" style="font-size:11.5px;max-width:140px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">' + esc(a.relativeDir || a.bundleDir || 'archives') + '</td>'
       + '<td style="text-align:right"><a class="btn-text" style="padding:2px 6px;font-size:12px" href="/api/archives/' + encodeURIComponent(a.id) + '/report" download>报告</a><a class="btn-text" style="padding:2px 6px;font-size:12px" href="/api/archives/' + encodeURIComponent(a.id) + '/manifest" download>清单</a></td>'
-      + '</tr>'
-    ).join('');
+      + '</tr>';
+    }).join('');
 
     const html = '<div style="display:flex;flex-direction:column;gap:8px">'
       + '<strong style="font-size:13px">封存季度账本</strong>'
@@ -946,7 +980,7 @@ input[type="checkbox"]{accent-color:var(--ink);width:15px;height:15px;cursor:poi
       + '<button type="button" class="btn btn-primary btn-sm" id="btnGenerateArchive">打包月度档案</button>'
       + '</div>'
       + latestHtml
-      + (histRows ? '<table class="mini-table"><thead><tr><th>月份</th><th>自检</th><th class="num">纸质票</th><th style="text-align:right">下载</th></tr></thead><tbody>' + histRows + '</tbody></table>' : '')
+      + (histRows ? '<table class="mini-table"><thead><tr><th>月份</th><th>真实性</th><th>位置</th><th style="text-align:right">下载</th></tr></thead><tbody>' + histRows + '</tbody></table>' : '')
       + '</div>'
       + '<div class="note-line muted" style="font-size:12px">'
       + '凭证与账簿建议冷备留存 30 年，年度财务报告永久保存。已完成结构完整性与防篡改自检；正式单套制不留纸质件前，请确保原件来自电子税务局或经官方查验；纸质发票请另存原件。本软件自检不构成官方认定。'
@@ -1414,11 +1448,215 @@ input[type="checkbox"]{accent-color:var(--ink);width:15px;height:15px;cursor:poi
     }));
   }
 
+  const VERIFY_CHANNEL_CN = {
+    manual_official: '税局官网人工核对',
+    tencent_cloud: '腾讯云',
+  };
+
+  function verifyPillHtml(inv, shortMode = true) {
+    const ch = VERIFY_CHANNEL_CN[inv.verifyChannel] || '';
+    const suffix = (!shortMode && ch) ? ' · ' + esc(ch) : '';
+    if (inv.verifyState === 'valid') return '<span class="pill pill-ok">' + (shortMode ? '已验真' : '已验真有效') + suffix + '</span>';
+    if (inv.verifyState === 'cancelled') return '<span class="pill pill-bad">' + (shortMode ? '已作废·禁' : '已作废（禁报销）') + suffix + '</span>';
+    if (inv.verifyState === 'red_flushed') return '<span class="pill pill-bad">' + (shortMode ? '已红冲·禁' : '已红冲（禁报销）') + suffix + '</span>';
+    if (inv.verifyState === 'mismatch') return '<span class="pill pill-bad">票面不符' + suffix + '</span>';
+    if (inv.verifyState === 'error') return '<span class="pill pill-bad">验真异常</span>';
+    return '<span class="pill">未验真</span>';
+  }
+
+  function copyTextSafe(text, label) {
+    const done = () => showToast('已复制' + label + '：' + text);
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(done).catch(() => {
+        fallbackCopy(text);
+        done();
+      });
+    } else {
+      fallbackCopy(text);
+      done();
+    }
+  }
+  function fallbackCopy(text) {
+    const ta = document.createElement('textarea');
+    ta.value = text;
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    document.body.appendChild(ta);
+    ta.select();
+    try { document.execCommand('copy'); } catch (_) {}
+    document.body.removeChild(ta);
+  }
+
+  function openOfficialVerifyModal(inv) {
+    const officialUrl = (state.bootstrap && state.bootstrap.verifierSettings && state.bootstrap.verifierSettings.officialVerifyUrl) || 'https://inv-veri.chinatax.gov.cn/';
+    const copyRow = (label, val, key) => '<div class="copy-row">'
+      + '<div class="copy-row-meta"><span class="muted" style="font-size:11.5px">' + esc(label) + '</span><span class="copy-row-val">' + esc(val || '—') + '</span></div>'
+      + (val ? '<button type="button" class="btn btn-sm" data-copy-key="' + esc(key) + '">复制</button>' : '')
+      + '</div>';
+    const isTerminal = inv.verifyState === 'cancelled' || inv.verifyState === 'red_flushed';
+    const curHistory = inv.verifyAt
+      ? '<div class="note-line">上次核验：' + verifyPillHtml(inv, false) + ' · ' + esc(fmtLocalTime(inv.verifyAt)) + (inv.verifyNote ? '<div class="muted" style="margin-top:4px">' + esc(inv.verifyNote) + '</div>' : '') + '</div>'
+      : '';
+    openModal(
+      '官网查验辅助（0 元免费 · 零外网请求）',
+      '<div class="note-line">本工具绝不爬税局、不自动识别验证码。请您本人打开官方网址核对以下信息后，手动回填结果。' + (isTerminal ? '<br><strong>提示：</strong>当前为终态拦截，若确系误标，可通过下方按钮人工显式变更并留痕。' : '') + '</div>'
+        + '<div class="soft-panel" style="flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap">'
+        + '<div><div class="muted" style="font-size:11.5px">国家税务总局全国增值税发票查验平台</div><div class="mono" style="font-weight:600">' + esc(officialUrl) + '</div></div>'
+        + '<a class="btn btn-primary btn-sm" href="' + esc(officialUrl) + '" target="_blank" rel="noopener noreferrer">打开税局官网</a>'
+        + '</div>'
+        + '<div style="display:flex;flex-direction:column;gap:8px">'
+        + copyRow('发票号码', inv.invoiceNo || '', 'invoiceNo')
+        + copyRow('开票日期', inv.issueDate || '', 'issueDate')
+        + copyRow('不含税金额（元）', inv.totalExTaxYuan || '', 'exTax')
+        + copyRow('价税合计（元，数电票必填）', inv.totalIncTaxYuan || '', 'incTax')
+        + '</div>'
+        + curHistory
+        + '<div class="inline-form">'
+        + '<div class="field-row"><label>核验人</label><input id="mvActor" type="text" value="local_owner"></div>'
+        + '<div class="field-row"><label>备注（选填）</label><input id="mvNote" type="text" placeholder="如：官网已核对截图留存"></div>'
+        + '</div>'
+        + '<div style="display:flex;gap:8px;flex-wrap:wrap;padding-top:4px">'
+        + '<button type="button" class="btn btn-sm btn-ok-solid" data-mv-state="valid">我已在税局官网核验有效</button>'
+        + '<button type="button" class="btn btn-sm btn-bad-solid" data-mv-state="cancelled">标记已作废</button>'
+        + '<button type="button" class="btn btn-sm btn-bad-solid" data-mv-state="red_flushed">标记已红冲</button>'
+        + '<button type="button" class="btn btn-sm btn-danger" data-mv-state="mismatch">标记异常/不符</button>'
+        + '</div>',
+      '<button type="button" class="btn" data-cancel onclick="window.__closeModal()">关闭</button>',
+      false
+    );
+    const valMap = {
+      invoiceNo: inv.invoiceNo || '',
+      issueDate: inv.issueDate || '',
+      exTax: inv.totalExTaxYuan || '',
+      incTax: inv.totalIncTaxYuan || '',
+    };
+    const labelMap = { invoiceNo: '发票号码', issueDate: '开票日期', exTax: '不含税金额', incTax: '价税合计' };
+    document.querySelectorAll('#modalBody [data-copy-key]').forEach((b) => b.addEventListener('click', () => {
+      const k = b.dataset.copyKey;
+      copyTextSafe(valMap[k] || '', labelMap[k] || '');
+    }));
+    document.querySelectorAll('#modalBody [data-mv-state]').forEach((b) => b.addEventListener('click', async () => {
+      const st = b.dataset.mvState;
+      try {
+        await api('/api/human/invoices/' + encodeURIComponent(inv.id) + '/verify-manual', {
+          method: 'POST',
+          body: JSON.stringify({
+            state: st,
+            actorId: document.getElementById('mvActor').value.trim() || 'local_owner',
+            note: document.getElementById('mvNote').value.trim(),
+          }),
+        });
+        if (st === 'cancelled' || st === 'red_flushed') state.selectedInvoices.delete(inv.id);
+        closeModal();
+        showToast(st === 'valid' ? '已记录官网核验有效' : '已更新状态并同步风控拦截');
+        await refresh();
+        const updated = (state.bootstrap && state.bootstrap.invoices || []).find((x) => x.id === inv.id);
+        if (updated) openInvoiceDrawer(updated);
+      } catch (e) { setModalError(translateErr(e.message)); }
+    }));
+  }
+
+  function openVerifierSettingsDrawer() {
+    const vs = (state.bootstrap && state.bootstrap.verifierSettings) || {
+      mode: 'disabled', configured: false, hasTencentSecretId: false, hasTencentSecretKey: false,
+      tencentSecretIdMasked: '', tencentSecretKeyMasked: '', tencentRegion: 'ap-guangzhou',
+    };
+    const hasSaved = Boolean(vs.hasTencentSecretId || vs.hasTencentSecretKey);
+    const modeLabel = vs.mode === 'tencent_cloud'
+      ? (vs.configured ? '腾讯云已启用' : '腾讯云未填密钥')
+      : (hasSaved ? '已暂停（保留密钥）' : '默认关闭（零外发）');
+    const html = '<div class="soft-panel" style="flex-direction:row;align-items:center;justify-content:space-between;flex-wrap:wrap">'
+      + '<div><div class="muted" style="font-size:11.5px">当前查验通道</div><div style="font-weight:600;margin-top:2px">' + esc(modeLabel) + '</div></div>'
+      + '<span class="pill ' + (vs.mode === 'tencent_cloud' && vs.configured ? 'pill-ok' : '') + '">' + (vs.mode === 'disabled' ? '零外发' : '官方白名单 HTTPS') + '</span>'
+      + '</div>'
+      + '<div class="note-line">密钥仅存于本机独立凭据文件（0600 权限），<strong>绝不写入</strong>数据库、导出表、档案袋或日志；严禁自定义地址防内网探测；AI 无权读写密钥。<br>当前支持 0 元官网核对与腾讯云自配 Key；阿里云通道将另案排期。</div>'
+      + '<div id="verifierErrBox" class="note-line note-bad" style="display:none;font-weight:500"></div>'
+      + '<div class="field-row"><label>查验模式</label>'
+      + '<select id="vfMode">'
+      + '<option value="disabled"' + (vs.mode === 'disabled' ? ' selected' : '') + '>默认关闭（0 元离线，使用官网核对辅助）</option>'
+      + '<option value="tencent_cloud"' + (vs.mode === 'tencent_cloud' ? ' selected' : '') + '>腾讯云自配密钥（标准 TC3 签名）</option>'
+      + '</select></div>'
+      + '<div id="vfTencentBox" class="soft-panel" style="display:none">'
+      + '<div style="font-weight:600;font-size:13px">腾讯云配置</div>'
+      + '<div class="field-row"><label>SecretId ' + (vs.tencentSecretIdMasked ? '<span class="pill pill-ok" style="margin-left:6px">已保存：' + esc(vs.tencentSecretIdMasked) + '</span>' : '') + '</label><input id="vfTcId" type="text" placeholder="留空保留已保存密钥" autocomplete="off"></div>'
+      + '<div class="field-row"><label>SecretKey ' + (vs.tencentSecretKeyMasked ? '<span class="pill pill-ok" style="margin-left:6px">已保存：' + esc(vs.tencentSecretKeyMasked) + '</span>' : '') + '</label><input id="vfTcKey" type="password" placeholder="留空保留已保存密钥" autocomplete="off"></div>'
+      + '<div class="field-row"><label>地域</label><input id="vfTcRegion" type="text" value="' + esc(vs.tencentRegion || 'ap-guangzhou') + '"></div>'
+      + '</div>'
+      + '<div style="display:flex;gap:8px;flex-wrap:wrap;padding-top:4px">'
+      + '<button type="button" class="btn btn-primary btn-sm" id="btnSaveVerifier">保存设置</button>'
+      + '<button type="button" class="btn btn-sm" id="btnResetVerifier">恢复离线默认</button>'
+      + '<button type="button" class="btn btn-danger btn-sm" id="btnClearVerifier">清空凭据</button>'
+      + '</div>'
+      + '<div class="muted" style="font-size:12px">「恢复离线默认」仅暂停外发并保留已存密钥；「清空凭据」将二次确认后彻底删除密钥文件。</div>';
+    openDrawer('查验通道设置', html, { kind: 'verifier' });
+
+    const syncBoxes = () => {
+      document.getElementById('vfTencentBox').style.display = document.getElementById('vfMode').value === 'tencent_cloud' ? 'flex' : 'none';
+    };
+    const showErr = (msg) => {
+      const el = document.getElementById('verifierErrBox');
+      el.textContent = msg;
+      el.style.display = msg ? 'block' : 'none';
+    };
+    document.getElementById('vfMode').addEventListener('change', syncBoxes);
+    syncBoxes();
+
+    document.getElementById('btnSaveVerifier').addEventListener('click', async () => {
+      try {
+        showErr('');
+        const payload = {
+          mode: document.getElementById('vfMode').value,
+          tencentRegion: document.getElementById('vfTcRegion').value.trim(),
+        };
+        const tcId = document.getElementById('vfTcId').value.trim();
+        const tcKey = document.getElementById('vfTcKey').value.trim();
+        if (tcId) payload.tencentSecretId = tcId;
+        if (tcKey) payload.tencentSecretKey = tcKey;
+        await api('/api/human/verifier/settings', { method: 'POST', body: JSON.stringify(payload) });
+        showToast('查验通道设置已保存');
+        await refresh();
+        openVerifierSettingsDrawer();
+      } catch (e) { showErr(translateErr(e.message)); }
+    });
+    document.getElementById('btnResetVerifier').addEventListener('click', async () => {
+      try {
+        await api('/api/human/verifier/reset', { method: 'POST', body: '{}' });
+        showToast('已切回离线默认（密钥已保留）');
+        await refresh();
+        openVerifierSettingsDrawer();
+      } catch (e) { showErr(translateErr(e.message)); }
+    });
+    document.getElementById('btnClearVerifier').addEventListener('click', () => {
+      openModal(
+        '确认清空本机云查验凭据？',
+        '<div class="note-line note-bad">清空后将删除本机凭据文件并切回离线默认模式；如需再次启用需重新填写密钥。</div>',
+        '<button type="button" class="btn" data-cancel onclick="window.__closeModal()">取消</button>'
+          + '<button type="button" class="btn btn-danger" id="confirmClearVerifierBtn">确认清空</button>'
+      );
+      document.getElementById('confirmClearVerifierBtn').addEventListener('click', async () => {
+        try {
+          await api('/api/human/verifier/clear', { method: 'POST', body: '{}' });
+          closeModal();
+          showToast('已清空本机凭据并恢复离线默认');
+          await refresh();
+          openVerifierSettingsDrawer();
+        } catch (e) { setModalError(translateErr(e.message)); }
+      });
+    });
+  }
+  document.getElementById('btnVerifierSettings').addEventListener('click', openVerifierSettingsDrawer);
+
   function renderExpense(data) {
     const sel = document.getElementById('batchPartySelect');
     const prev = sel.value;
     sel.innerHTML = '<option value="">归属客户（可选）</option>' + data.customers.map((c) => '<option value="' + esc(c.id) + '">' + esc(c.name) + '</option>').join('');
     sel.value = prev;
+
+    const vs = data.verifierSettings || { mode: 'disabled', configured: false };
+    const modeTag = document.getElementById('verifierModeTag');
+    if (modeTag) {
+      modeTag.textContent = vs.mode === 'tencent_cloud' && vs.configured ? '· 腾讯云' : '· 离线';
+    }
 
     const invBody = document.getElementById('invoiceTableBody');
     if (!data.invoices.length) {
@@ -1428,7 +1666,9 @@ input[type="checkbox"]{accent-color:var(--ink);width:15px;height:15px;cursor:poi
         const isParseExc = i.dedupNamespace === 'parse_exception';
         const isConflict = i.dedupNamespace === 'conflict_exception';
         const isBadRow = i.status === 'exception' || isParseExc || isConflict;
-        const selectable = !isBadRow && (i.docType === 'einvoice_in' || i.docType === 'expense_receipt') && !i.batchId;
+        const isBlockedVerify = i.verifyState === 'cancelled' || i.verifyState === 'red_flushed';
+        if (isBlockedVerify) state.selectedInvoices.delete(i.id);
+        const selectable = !isBadRow && !isBlockedVerify && (i.docType === 'einvoice_in' || i.docType === 'expense_receipt') && !i.batchId;
         const checked = state.selectedInvoices.has(i.id);
 
         const vendorText = isParseExc
@@ -1441,16 +1681,30 @@ input[type="checkbox"]{accent-color:var(--ink);width:15px;height:15px;cursor:poi
           ? '<span class="pill pill-bad">坏票</span>'
           : isConflict
             ? '<span class="pill pill-bad">冲突</span>'
-            : i.titleMismatch
-              ? '<span class="pill pill-bad">抬头不对</span>'
-              : i.status === 'matched'
-                ? '<span class="pill pill-ok">已报销</span>'
-                : i.isPaperInvoice
-                  ? '<span class="pill">纸质</span>'
-                  : '<span class="pill">待核对</span>';
+            : i.verifyState === 'cancelled'
+              ? '<span class="pill pill-bad">已作废·禁</span>'
+              : i.verifyState === 'red_flushed'
+                ? '<span class="pill pill-bad">已红冲·禁</span>'
+                : i.verifyState === 'mismatch'
+                  ? '<span class="pill pill-bad">票面不符</span>'
+                  : i.verifyState === 'error'
+                    ? '<span class="pill pill-bad">验真异常</span>'
+                    : i.titleMismatch
+                      ? '<span class="pill pill-bad">抬头不对</span>'
+                      : i.verifyState === 'valid'
+                        ? '<span class="pill pill-ok">已验真</span>'
+                        : i.status === 'matched'
+                          ? '<span class="pill pill-ok">已报销</span>'
+                          : i.isPaperInvoice
+                            ? '<span class="pill">纸质</span>'
+                            : '<span class="pill">待核对</span>';
 
-        return '<tr class="clickable" data-inv-id="' + esc(i.id) + '">'
-          + '<td onclick="event.stopPropagation()">' + (selectable ? '<input type="checkbox" class="inv-cb" data-id="' + esc(i.id) + '"' + (checked ? ' checked' : '') + '>' : '') + '</td>'
+        const checkCell = selectable
+          ? '<input type="checkbox" class="inv-cb" data-id="' + esc(i.id) + '"' + (checked ? ' checked' : '') + '>'
+          : (isBlockedVerify ? '<span class="pill pill-bad" style="padding:1px 6px;font-size:11px" title="已作废/已红冲，禁止勾选报销">禁</span>' : '');
+
+        return '<tr class="clickable' + (isBlockedVerify ? ' row-blocked' : '') + '" data-inv-id="' + esc(i.id) + '">'
+          + '<td onclick="event.stopPropagation()">' + checkCell + '</td>'
           + '<td title="' + esc(vendorText) + '"><strong>' + esc(vendorText) + '</strong></td>'
           + '<td class="tnum" style="color:var(--text-2)">' + esc(i.issueDate || '—') + '</td>'
           + '<td style="color:var(--text-2)">' + esc(typeShort) + '</td>'
@@ -1502,7 +1756,31 @@ input[type="checkbox"]{accent-color:var(--ink);width:15px;height:15px;cursor:poi
     const isParseExc = inv.dedupNamespace === 'parse_exception';
     const isConflict = inv.dedupNamespace === 'conflict_exception';
     const isBadRow = inv.status === 'exception' || isParseExc || isConflict;
-    const html = (isBadRow && inv.exceptionReason ? '<div class="note-line note-bad"><strong>隔离原因：</strong>' + esc(inv.exceptionReason) + '</div>' : '')
+    const isBlockedVerify = inv.verifyState === 'cancelled' || inv.verifyState === 'red_flushed';
+    const vs = (state.bootstrap && state.bootstrap.verifierSettings) || { mode: 'disabled', configured: false };
+    const onlineEnabled = vs.mode === 'tencent_cloud' && Boolean(vs.configured);
+
+    const verifySection = isBadRow ? '' : (
+      '<div class="section-divider">'
+      + '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px">'
+      + '<strong style="font-size:13px">发票真伪查验</strong>'
+      + verifyPillHtml(inv, false)
+      + '</div>'
+      + (inv.verifyAt
+          ? '<div class="muted" style="font-size:12px">最近查验：' + esc(fmtLocalTime(inv.verifyAt)) + (inv.verifyNote ? '<br>' + esc(inv.verifyNote) : '') + (inv.verifyReceiptHash ? '<br>回执哈希：<span class="mono">' + esc(inv.verifyReceiptHash.slice(0, 16)) + '…</span>' : '') + '</div>'
+          : '<div class="muted" style="font-size:12px">尚未做来源验真。建议用 0 元官网核对或自配腾讯云验真后再归档。</div>')
+      + '<div style="display:flex;gap:8px;flex-wrap:wrap">'
+      + '<button type="button" class="btn btn-sm" id="btnDrawerOfficialVerify">官网查验辅助</button>'
+      + '<button type="button" class="btn btn-sm" id="btnDrawerOnlineVerify"'
+        + (isBlockedVerify
+            ? ' disabled title="已作废/已红冲为终态，如需解除请通过「官网查验辅助」人工复核"'
+            : (onlineEnabled ? '' : ' disabled title="请先在「查验通道」配置腾讯云密钥"'))
+        + '>在线验真</button>'
+      + '</div></div>'
+    );
+
+    const html = (isBlockedVerify ? '<div class="note-line note-bad"><strong>终态拦截：</strong>此发票' + (inv.verifyState === 'cancelled' ? '已作废' : '已红冲') + '，已硬禁止打包报销与新建记账草稿；如需解除请走「官网查验辅助」人工显式复核。</div>' : '')
+      + (isBadRow && inv.exceptionReason ? '<div class="note-line note-bad"><strong>隔离原因：</strong>' + esc(inv.exceptionReason) + '</div>' : '')
       + (inv.titleMismatch ? '<div class="note-line note-bad"><strong>抬头不符：</strong>' + esc(inv.titleMismatchReason || '购买方抬头与本公司不一致') + '</div>' : '')
       + (inv.isPaperInvoice ? '<div class="note-line">纸质发票请另行妥善保存纸质原件。</div>' : '')
       + '<div class="soft-panel"><div class="kv-grid">'
@@ -1516,8 +1794,67 @@ input[type="checkbox"]{accent-color:var(--ink);width:15px;height:15px;cursor:poi
       + '<div class="kv-k">归属客户</div><div class="kv-v">' + esc(inv.partyName || '未关联') + '</div>'
       + (inv.sha256 ? '<div class="kv-k">原件哈希</div><div class="kv-v mono">' + esc(inv.sha256.slice(0, 24)) + '…</div>' : '')
       + '</div></div>'
+      + verifySection
       + (isBadRow && !inv.batchId ? '<div><button type="button" class="btn btn-danger btn-sm" id="btnDrawerRemoveExc">移出异常记录</button></div>' : '');
     openDrawer(isParseExc ? '坏票详情（已隔离）' : (inv.sellerName || '发票详情'), html, { kind: 'invoice' });
+
+    const ovOfficialBtn = document.getElementById('btnDrawerOfficialVerify');
+    if (ovOfficialBtn) {
+      ovOfficialBtn.addEventListener('click', () => openOfficialVerifyModal(inv));
+    }
+    const ovOnlineBtn = document.getElementById('btnDrawerOnlineVerify');
+    if (ovOnlineBtn) {
+      ovOnlineBtn.addEventListener('click', async () => {
+        const invNo = inv.invoiceNo || '';
+        const isAllDigital = /^[0-9]{20}$/.test(invNo);
+        const isSpecial = inv.invoiceKind === 'special' || inv.invoiceKind === 'red_special';
+        const runOnline = async (extra = {}) => {
+          ovOnlineBtn.disabled = true;
+          const oldTxt = ovOnlineBtn.textContent;
+          ovOnlineBtn.textContent = '验真中…';
+          try {
+            const res = await api('/api/human/invoices/' + encodeURIComponent(inv.id) + '/verify-online', {
+              method: 'POST',
+              body: JSON.stringify(Object.assign({ actorId: 'local_owner' }, extra)),
+            });
+            const st = res.receipt && res.receipt.state;
+            showToast(st === 'valid' ? '在线验真通过' : ((res.receipt && res.receipt.summary) || '已完成在线验真'));
+            await refresh();
+            const updated = ((state.bootstrap && state.bootstrap.invoices) || []).find((x) => x.id === inv.id);
+            if (updated) openInvoiceDrawer(updated);
+          } catch (e) {
+            showToast(translateErr(e.message));
+            ovOnlineBtn.disabled = false;
+            ovOnlineBtn.textContent = oldTxt;
+          }
+        };
+        if (!isAllDigital && !isSpecial) {
+          openModal(
+            '在线验真 · 补全传统发票要素',
+            '<div class="note-line">当前为 8 位传统普通发票（<code>' + esc(invNo) + '</code>）。腾讯云核验要求填写<strong>校验码后 6 位</strong>。</div>'
+              + '<div class="inline-form">'
+              + '<div class="field-row"><label>发票代码（选填）</label><input id="ovInvCode" type="text" placeholder="10 或 12 位数字"></div>'
+              + '<div class="field-row"><label>校验码后 6 位（必填）*</label><input id="ovCheckCode" type="text" maxlength="6" placeholder="如：123456"></div>'
+              + '</div>',
+            '<button type="button" class="btn" data-cancel onclick="window.__closeModal()">取消</button>'
+              + '<button type="button" class="btn btn-primary" id="confirmOnlineVerifyBtn">发起在线验真</button>',
+            false
+          );
+          document.getElementById('confirmOnlineVerifyBtn').addEventListener('click', async () => {
+            const cc = document.getElementById('ovCheckCode').value.trim();
+            if (!/^[0-9A-Za-z]{6}$/.test(cc)) {
+              setModalError('请输入 6 位校验码后 6 位（字母或数字）');
+              return;
+            }
+            const ic = document.getElementById('ovInvCode').value.trim();
+            closeModal();
+            await runOnline({ invoiceCode: ic, checkCode: cc });
+          });
+          return;
+        }
+        await runOnline({});
+      });
+    }
     const rmBtn = document.getElementById('btnDrawerRemoveExc');
     if (rmBtn) {
       rmBtn.addEventListener('click', () => {

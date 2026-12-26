@@ -16,6 +16,7 @@ import { getFourNumbersSummary, ledgerCoverageCheck, writeAuditLog } from './led
 import { listCustomers } from './crm.js';
 import { listContracts } from './contracts.js';
 import { listInvoices } from './expense.js';
+import { formatVerifyStateLabel } from './invoice-verifier.js';
 
 const FORMULA_PREFIX_RE = /^[=+\-@\t\r]/;
 
@@ -132,6 +133,7 @@ export function buildMarkdownSummary(handle: BookHandle): string {
       const warn = [
         i.titleMismatch ? '抬头不符' : '',
         i.isPaperInvoice ? '纸质票需留原件' : '',
+        i.verifyState && i.verifyState !== 'unverified' ? formatVerifyStateLabel(i.verifyState, i.verifyChannel) : '',
         i.exceptionReason ? '异常待排查' : '',
       ]
         .filter(Boolean)
@@ -245,7 +247,7 @@ export function buildExcelCompatibleCsv(
           escapeCsvTextCell(i.titleMismatch ? '是' : '否'),
           escapeCsvTextCell(i.isPaperInvoice ? '是(需留纸质原件)' : '否'),
           escapeCsvTextCell(i.batchId ?? ''),
-          escapeCsvTextCell(i.verificationStatus === 'unverified' ? '未查验真伪' : i.verificationStatus),
+          escapeCsvTextCell(formatVerifyStateLabel(i.verifyState, i.verifyChannel)),
         ].join(','),
       ),
     ].join('\r\n') +

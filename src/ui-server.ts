@@ -60,6 +60,15 @@ import {
   voidExpenseBatchHuman,
 } from './expense.js';
 import {
+  clearVerifierCredentials,
+  getMaskedVerifierSettings,
+  listVerificationReceipts,
+  recordManualOfficialVerificationHuman,
+  resetVerifierToOfflineDefault,
+  saveVerifierSettings,
+  verifyInvoiceOnlineHuman,
+} from './invoice-verifier.js';
+import {
   getWhitelistedInboxDir,
   scanLocalMailFolder,
   scanWhitelistedInboxDir,
@@ -417,7 +426,12 @@ function buildBootstrapPayload(handle: BookHandle) {
     pendingAllocations: bossTodo.pendingAllocations,
     postedEntries,
     openPeriods,
-    archives: listArchiveBundles(handle),
+    archives: listArchiveBundles(handle).map((a) => ({
+      ...a,
+      relativeDir: `archives/${path.basename(a.bundleDir)}`,
+      bundleDir: path.basename(a.bundleDir), // Never leak host drive letters/usernames to browser UI!
+    })),
+    verifierSettings: getMaskedVerifierSettings(handle.dataDir),
     traces,
     traceByTargetId,
   };
@@ -853,7 +867,97 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
         return;
       }
 
+      // === Invoice Verification Settings & Receipts (keys NEVER returned unmasked!) ===
+      if (method === 'GET' && pathname === '/api/verifier/settings') {
+        sendJson(res, 200, getMaskedVerifierSettings(handle.dataDir));
+        return;
+      }
+      const invRecMatch = /^\/api\/invoices\/([^/]+)\/verification-receipts$/.exec(pathname);
+      if (method === 'GET' && invRecMatch) {
+        sendJson(res, 200, {
+          receipts: listVerificationReceipts(handle, decodeURIComponent(invRecMatch[1]!)),
+        });
+        return;
+      }
+
       // === HUMAN-ONLY ACTIONS (NEVER exposed via MCP!) ===
+      if (method === 'POST' && pathname === '/api/human/verifier/settings') {
+        const b = await readJsonBody(req);
+        const token = issueHumanConfirmation({
+          actorId: 'local_owner',
+          authContext: 'local_web_human_confirm',
+          expectedDraftVersion: 1n,
+        });
+        const out = saveVerifierSettings(handle.dataDir, b, token);
+        broadcastUpdate('verifier_settings_updated');
+        sendJson(res, 200, out);
+        return;
+      }
+      if (method === 'POST' && pathname === '/api/human/verifier/clear') {
+        const token = issueHumanConfirmation({
+          actorId: 'local_owner',
+          authContext: 'local_web_human_confirm',
+          expectedDraftVersion: 1n,
+        });
+        const out = clearVerifierCredentials(handle.dataDir, token);
+        broadcastUpdate('verifier_settings_cleared');
+        sendJson(res, 200, out);
+        return;
+      }
+      if (method === 'POST' && pathname === '/api/human/verifier/reset') {
+        const token = issueHumanConfirmation({
+          actorId: 'local_owner',
+          authContext: 'local_web_human_confirm',
+          expectedDraftVersion: 1n,
+        });
+        const out = resetVerifierToOfflineDefault(handle.dataDir, token);
+        broadcastUpdate('verifier_settings_reset');
+        sendJson(res, 200, out);
+        return;
+      }
+      const verifyManualMatch = /^\/api\/human\/invoices\/([^/]+)\/verify-manual$/.exec(pathname);
+      if (method === 'POST' && verifyManualMatch) {
+        const b = await readJsonBody(req);
+        const stateRaw = String(b.state ?? '');
+        const token = issueHumanConfirmation({
+          actorId: String(b.actorId ?? 'local_owner').trim() || 'local_owner',
+          authContext: 'local_web_human_confirm',
+          expectedDraftVersion: 1n,
+        });
+        const receipt = recordManualOfficialVerificationHuman(
+          handle,
+          {
+            documentId: decodeURIComponent(verifyManualMatch[1]!),
+            state: stateRaw as 'valid' | 'cancelled' | 'red_flushed' | 'mismatch',
+            ...(typeof b.note === 'string' ? { note: b.note } : {}),
+          },
+          token,
+        );
+        broadcastUpdate('invoice_verified_manual');
+        sendJson(res, 200, { ok: true, receipt });
+        return;
+      }
+      const verifyOnlineMatch = /^\/api\/human\/invoices\/([^/]+)\/verify-online$/.exec(pathname);
+      if (method === 'POST' && verifyOnlineMatch) {
+        const b = await readJsonBody(req);
+        const token = issueHumanConfirmation({
+          actorId: String(b.actorId ?? 'local_owner').trim() || 'local_owner',
+          authContext: 'local_web_human_confirm',
+          expectedDraftVersion: 1n,
+        });
+        const receipt = await verifyInvoiceOnlineHuman(
+          handle,
+          {
+            documentId: decodeURIComponent(verifyOnlineMatch[1]!),
+            ...(typeof b.invoiceCode === 'string' ? { invoiceCode: b.invoiceCode } : {}),
+            ...(typeof b.checkCode === 'string' ? { checkCode: b.checkCode } : {}),
+          },
+          token,
+        );
+        broadcastUpdate('invoice_verified_online');
+        sendJson(res, 200, { ok: true, receipt });
+        return;
+      }
       const reimMatch = /^\/api\/human\/expense-batches\/([^/]+)\/reimburse$/.exec(pathname);
       if (method === 'POST' && reimMatch) {
         const b = await readJsonBody(req);
