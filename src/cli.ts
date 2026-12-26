@@ -1,16 +1,24 @@
 #!/usr/bin/env node
 /**
- * Local CLI for Merid-OPCbot.
+ * Unified local CLI for Merid-OPCbot.
  *
- * Includes the INDEPENDENT human confirmation entry (`post-human`, `close-period`, `reverse-human`)
- * which is strictly separated from the AI / MCP stdio surface.
+ * Commands:
+ *   opcbot ui [--data-dir ./data] [--port 3721] [--open]
+ *   opcbot mcp [--data-dir ./data] [--modules=crm,contract,expense,erp]
+ *   opcbot demo [--keep]
+ *   opcbot install-skills [--target <dir>]
+ *   ...plus independent human confirmation & backup commands.
  */
 
+import { cpSync, existsSync, mkdirSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { backupBook, openBook, restoreBook } from './db.js';
 import {
   allocateSettlementHuman,
   closePeriodHuman,
   ensureAccountingPeriod,
+  ensureQuarterPeriodForDate,
   getFourNumbersSummary,
   getJournalEntryDetail,
   issueHumanConfirmation,
@@ -18,15 +26,21 @@ import {
   postDraftEntryHuman,
   reversePostedEntryHuman,
   seedDefaultAccounts,
+  upsertCompanyProfile,
   voidDraftEntryHuman,
 } from './ledger.js';
 import { parseYuanToCents } from './money.js';
 import { ingestEInvoiceByImportId, registerControlledImport } from './einvoice-xml.js';
+import { generateMonthlyArchive } from './archive.js';
+import { scanLocalMailFolder, setWhitelistedInboxDir } from './mail-intake.js';
 import { exportLocalHandoverPack } from './export.js';
 import { runOfflineDemo } from './demo.js';
-import { startMcpStdioServer } from './mcp-stdio.js';
+import { parseModulesFlag, startMcpStdioServer } from './mcp-stdio.js';
+import { startUiServer } from './ui-server.js';
 
 function getArg(args: string[], flag: string): string | undefined {
+  const eq = args.find((a) => a.startsWith(`${flag}=`));
+  if (eq) return eq.slice(flag.length + 1);
   const idx = args.indexOf(flag);
   if (idx === -1) return undefined;
   return args[idx + 1];
@@ -42,11 +56,46 @@ async function main(): Promise<void> {
   const dataDir = getArg(argv, '--data-dir') ?? './data';
 
   switch (cmd) {
+    case 'ui': {
+      const port = Number(getArg(argv, '--port') ?? 3721);
+      const openBrowser = argv.includes('--open');
+      const handle = await startUiServer({ dataDir, port, openBrowser });
+      process.stdout.write(`Merid-OPCbot 本地活表已启动：${handle.url}（仅监听 127.0.0.1，按 Ctrl+C 停止）\n`);
+      const shutdown = async () => {
+        await handle.close();
+        process.exit(0);
+      };
+      process.on('SIGINT', shutdown);
+      process.on('SIGTERM', shutdown);
+      return;
+    }
+
+    case 'install-skills': {
+      const skillsSrc = path.resolve(import.meta.dirname, '..', '..', 'skills');
+      const targetRoot =
+        getArg(argv, '--target') ?? path.join(os.homedir(), '.agents', 'skills');
+      if (!existsSync(skillsSrc)) {
+        throw new Error(`skills directory not found: ${skillsSrc}`);
+      }
+      mkdirSync(targetRoot, { recursive: true });
+      const installed: string[] = [];
+      for (const name of ['opc-cfo', 'opc-clo', 'opc-ip']) {
+        const src = path.join(skillsSrc, name);
+        const dst = path.join(targetRoot, name);
+        if (existsSync(src)) {
+          cpSync(src, dst, { recursive: true });
+          installed.push(dst);
+        }
+      }
+      printJson({ ok: true, targetRoot, installed });
+      return;
+    }
+
     case 'demo': {
       const keep = argv.includes('--keep');
       const result = await runOfflineDemo({ keepFiles: keep });
       printJson({
-        message: '3 分钟离线合成演示闭环完成（零网络、零外部模型）',
+        message: '3 分钟离线完整版合成演示闭环完成（CRM/合同/发票池费用包/ERP四数/单套制电子档案/Excel与MD导出/备份还原）',
         ...result,
       });
       return;
@@ -56,8 +105,77 @@ async function main(): Promise<void> {
       const book = openBook(dataDir);
       try {
         seedDefaultAccounts(book);
-        ensureAccountingPeriod(book, '2026-Q1', '2026-01-01', '2026-03-31');
-        printJson({ ok: true, bookId: book.bookId, dataDir: book.dataDir });
+        const today = new Date().toISOString().slice(0, 10);
+        const p = ensureQuarterPeriodForDate(book, today);
+        printJson({ ok: true, bookId: book.bookId, dataDir: book.dataDir, ensuredPeriod: p });
+      } finally {
+        book.close();
+      }
+      return;
+    }
+
+    case 'set-profile': {
+      const legalName = getArg(argv, '--legal-name');
+      const taxId = getArg(argv, '--tax-id');
+      const taxpayerType = getArg(argv, '--taxpayer-type') === 'general' ? 'general' : 'small_scale';
+      const filingCycle = getArg(argv, '--filing-cycle') === 'monthly' ? 'monthly' : 'quarterly';
+      if (!legalName) throw new Error('missing --legal-name <company-name>');
+      const book = openBook(dataDir);
+      try {
+        upsertCompanyProfile(book, {
+          legalName,
+          ...(taxId ? { taxId } : {}),
+          taxpayerType,
+          filingCycle,
+        });
+        printJson({ ok: true, legalName, taxpayerType, filingCycle });
+      } finally {
+        book.close();
+      }
+      return;
+    }
+
+    case 'ensure-period': {
+      const dateStr = getArg(argv, '--date') ?? new Date().toISOString().slice(0, 10);
+      const book = openBook(dataDir);
+      try {
+        printJson({ ok: true, ...ensureQuarterPeriodForDate(book, dateStr) });
+      } finally {
+        book.close();
+      }
+      return;
+    }
+
+    case 'set-inbox-dir': {
+      const target = argv[1];
+      if (!target || target.startsWith('--')) throw new Error('用法：node dist/src/cli.js set-inbox-dir <本地收票文件夹路径>');
+      const book = openBook(dataDir);
+      try {
+        const real = setWhitelistedInboxDir(book, target);
+        printJson({ ok: true, inboxDir: real });
+      } finally {
+        book.close();
+      }
+      return;
+    }
+
+    case 'scan-mail': {
+      const folder = getArg(argv, '--folder');
+      const book = openBook(dataDir);
+      try {
+        printJson(scanLocalMailFolder(book, folder));
+      } finally {
+        book.close();
+      }
+      return;
+    }
+
+    case 'archive': {
+      const month = getArg(argv, '--month');
+      if (!month) throw new Error('missing --month <YYYY-MM>');
+      const book = openBook(dataDir);
+      try {
+        printJson(generateMonthlyArchive(book, month, { createdBy: getArg(argv, '--actor') ?? 'local_operator' }));
       } finally {
         book.close();
       }
@@ -186,7 +304,6 @@ async function main(): Promise<void> {
     }
 
     case 'post-human': {
-      // Independent human confirmation entry (NOT exposed via MCP)
       const entryId = getArg(argv, '--entry-id');
       const expectedVer = getArg(argv, '--expected-version');
       const actor = getArg(argv, '--actor');
@@ -315,15 +432,24 @@ async function main(): Promise<void> {
     }
 
     case 'mcp': {
-      startMcpStdioServer(dataDir);
+      const modules = parseModulesFlag(getArg(argv, '--modules'));
+      startMcpStdioServer(dataDir, modules);
       return;
     }
 
     default:
       process.stdout.write(`Merid-OPCbot CLI (Node >= 24, 零运行时依赖, 默认离线/零外发)
 用法:
+  opcbot ui [--data-dir ./data] [--port 3721] [--open]
+  opcbot mcp [--data-dir ./data] [--modules=crm,contract,expense,erp,trace]
+  opcbot install-skills [--target ~/.agents/skills]
   opcbot demo [--keep]
   opcbot init [--data-dir ./data]
+  opcbot set-profile --legal-name <name> [--tax-id <id>] [--taxpayer-type small_scale|general]
+  opcbot ensure-period [--date YYYY-MM-DD] [--data-dir ./data]
+  opcbot set-inbox-dir <dir> [--data-dir ./data]
+  opcbot scan-mail [--folder <path>] [--data-dir ./data]
+  opcbot archive --month <YYYY-MM> [--data-dir ./data]
   opcbot stage-einvoice --file <xml> [--data-dir ./data]
   opcbot ingest-einvoice --import-id <id> [--data-dir ./data]
   opcbot inspect-draft --entry-id <id> [--data-dir ./data]
@@ -334,7 +460,6 @@ async function main(): Promise<void> {
   opcbot reverse-human --entry-id <id> --period <open> --date <YYYY-MM-DD> --reason <text> --actor <name> --confirm-human
   opcbot summary | check | export [--data-dir ./data]
   opcbot backup --out <dir> | restore --from <dir> --to <dir>
-  opcbot mcp [--data-dir ./data]
 `);
   }
 }

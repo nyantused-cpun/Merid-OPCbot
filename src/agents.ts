@@ -211,6 +211,11 @@ export function legalReviewContract(
       .prepare(`UPDATE contracts SET legal_review_status = ? WHERE id = ?`)
       .run(status, params.contractId);
 
+    // Replace previous legal findings for this contract so re-running review never duplicates rows!
+    handle.db
+      .prepare(`DELETE FROM review_findings WHERE contract_id = ? AND agent_domain = 'legal'`)
+      .run(params.contractId);
+
     const ins = handle.db.prepare(
       `INSERT INTO review_findings (
          id, book_id, contract_id, agent_domain, category, severity,
@@ -276,6 +281,15 @@ export function ipCheckContractBackgroundIp(
 
   const now = new Date().toISOString();
   withWriteTransaction(handle.db, () => {
+    handle.db
+      .prepare(`UPDATE contracts SET ip_review_status = ? WHERE id = ?`)
+      .run(status, params.contractId);
+
+    // Replace previous IP findings for this contract so re-running review never duplicates rows!
+    handle.db
+      .prepare(`DELETE FROM review_findings WHERE contract_id = ? AND agent_domain = 'ip'`)
+      .run(params.contractId);
+
     const ins = handle.db.prepare(
       `INSERT INTO review_findings (
          id, book_id, contract_id, agent_domain, category, severity,

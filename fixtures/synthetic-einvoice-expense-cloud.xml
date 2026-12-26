@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<EInvoice>
+  <SpecVersion>CN-EINV-XML-V1</SpecVersion>
+  <InvoiceNo>26312000000000002088</InvoiceNo>
+  <Direction>in</Direction>
+  <InvoiceKind>normal</InvoiceKind>
+  <IssueDate>2026-02-12</IssueDate>
+  <Currency>CNY</Currency>
+  <Seller>
+    <Name>云算力示例科技有限公司（合成供应商）</Name>
+    <TaxId>91000000DEMO0099X9</TaxId>
+  </Seller>
+  <Buyer>
+    <Name>示例一人科技有限公司（合成演示主体）</Name>
+    <TaxId>91000000DEMO0001X1</TaxId>
+  </Buyer>
+  <Totals>
+    <AmountExTax>3000.00</AmountExTax>
+    <TaxAmount>180.00</TaxAmount>
+    <AmountIncTax>3180.00</AmountIncTax>
+  </Totals>
+  <Items>
+    <Item>
+      <Name>*信息技术服务*云服务器资源包（合成样本）</Name>
+      <TaxClassCode>3040201010000000000</TaxClassCode>
+      <AmountExTax>3000.00</AmountExTax>
+      <TaxRate>0.06</TaxRate>
+      <TaxAmount>180.00</TaxAmount>
+      <AmountIncTax>3180.00</AmountIncTax>
+      <TaxTreatment>taxable</TaxTreatment>
+    </Item>
+  </Items>
+</EInvoice>
