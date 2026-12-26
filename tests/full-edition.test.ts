@@ -452,6 +452,16 @@ describe('SYZ-541 Full Edition: CRM, Contracts, Expense Pool, Archive, Security 
         JSON.stringify({ name: '合法本地客户' }),
       );
       assert.equal(okPost.status, 201);
+
+      // 6. Boss-friendly plain-language HTML & bootstrap contract present
+      assert.match(okGet.body, /待老板确认/);
+      assert.match(okGet.body, /查看专业会计分录（给代账\/会计看）/);
+      assert.match(okGet.body, /封存本季账本/);
+      const boot = await req('/api/bootstrap', 'GET', { Host: `127.0.0.1:${srv.port}` });
+      assert.equal(boot.status, 200);
+      const bootJson = JSON.parse(boot.body);
+      assert.ok(Array.isArray(bootJson.enrichedDrafts));
+      assert.ok(Array.isArray(bootJson.pendingAllocations));
     } finally {
       await srv.close();
       rmSync(dir, { recursive: true, force: true });
