@@ -18,6 +18,7 @@ import { randomBytes } from 'node:crypto';
 import { spawn } from 'node:child_process';
 import { openBook, type BookHandle } from './db.js';
 import {
+  allocateSettlementHuman,
   closePeriodHuman,
   getFourNumbersSummary,
   getJournalEntryDetail,
@@ -140,6 +141,183 @@ function sendJson(res: http.ServerResponse, status: number, payload: unknown): v
   res.end(JSON.stringify(payload));
 }
 
+function buildBossTodoPayload(handle: BookHandle, summary: ReturnType<typeof getFourNumbersSummary>) {
+  const drafts = ledgerCoverageCheck(handle).draftEntriesPendingApproval;
+  const enrichedDrafts = drafts.map((d) => {
+    const meta = handle.db
+      .prepare(
+        `SELECT je.source_type, je.source_id, je.source_event, je.entry_date,
+                p.name AS party_name, c.title AS contract_title,
+                COALESCE(SUM(CASE WHEN jl.amount_cents > 0 THEN jl.amount_cents ELSE 0 END), 0) AS total_debit_cents
+         FROM journal_entries je
+         LEFT JOIN parties p ON p.id = je.party_id
+         LEFT JOIN contracts c ON c.id = je.contract_id
+         LEFT JOIN journal_lines jl ON jl.entry_id = je.id
+         WHERE je.id = ?
+         GROUP BY je.id`,
+      )
+      .get(d.entryId) as
+      | {
+          source_type: string;
+          source_id: string;
+          source_event: string;
+          entry_date: string;
+          party_name: string | null;
+          contract_title: string | null;
+          total_debit_cents: bigint;
+        }
+      | undefined;
+
+    const totalYuan = meta ? (Number(meta.total_debit_cents) / 100).toFixed(2) : '0.00';
+    const partyLabel = meta?.party_name ?? '往来单位';
+    const contractLabel = meta?.contract_title ?? '对应合同';
+    const st = meta?.source_type ?? 'manual';
+
+    let headline = `确认记入账本：${d.description}`;
+    let impactPreview = `点完后：这笔 ¥${Number(totalYuan).toLocaleString('zh-CN', { minimumFractionDigits: 2 })} 将正式记入账本`;
+    let actionLabel = '确认记账';
+    let billKind: 'income' | 'receipt' | 'expense' | 'general' = 'general';
+
+    if (st === 'bank_receipt') {
+      billKind = 'receipt';
+      const curCash = Number(summary.collectedCashYuan);
+      const curAr = Number(summary.outstandingReceivableYuan);
+      const amt = Number(totalYuan);
+      const nextCash = curCash + amt;
+      const nextAr = Math.max(0, curAr - amt);
+      headline = `确认记入账本：收到 ${partyLabel} ¥${amt.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`;
+      impactPreview = `点完后：已收款变 ¥${nextCash.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}，待收款参考减至 ¥${nextAr.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`;
+      actionLabel = '确认记账';
+    } else if (st === 'expense_batch') {
+      billKind = 'expense';
+      const amt = Number(totalYuan);
+      headline = `确认公司支出：${partyLabel} 相关成本 ¥${amt.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`;
+      impactPreview = `点完后：公司已记支出增加 ¥${amt.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}，「${partyLabel}」净利自动更新`;
+      actionLabel = '确认记账';
+    } else if (st === 'contract_milestone' || st === 'contract') {
+      billKind = 'income';
+      const amt = Number(totalYuan);
+      const curAr = Number(summary.outstandingReceivableYuan);
+      const nextAr = curAr + amt;
+      headline = `确认已履约待收：${contractLabel}（${partyLabel}）¥${amt.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`;
+      impactPreview = `点完后：待收款增至 ¥${nextAr.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}，不影响银行卡余额`;
+      actionLabel = '确认记账';
+    }
+
+    return {
+      ...d,
+      entryDate: meta?.entry_date ?? '',
+      sourceType: st,
+      partyName: meta?.party_name ?? null,
+      contractTitle: meta?.contract_title ?? null,
+      totalYuan,
+      billKind,
+      headline,
+      impactPreview,
+      actionLabel,
+    };
+  });
+
+  // Find posted unallocated cash receipt lines paired with open AR item lines of the same party
+  const cashLines = handle.db
+    .prepare(
+      `SELECT jl.id AS cash_line_id, je.party_id, p.name AS party_name,
+              je.contract_id, c.title AS contract_title,
+              ABS(jl.amount_cents) AS amt_cents, je.entry_date
+       FROM journal_lines jl
+       JOIN journal_entries je ON je.id = jl.entry_id
+       JOIN accounts a ON a.code = jl.account_code
+       JOIN parties p ON p.id = je.party_id
+       LEFT JOIN contracts c ON c.id = je.contract_id
+       WHERE je.status = 'posted' AND a.ar_ap_kind = 'ar' AND jl.amount_cents < 0
+         AND je.reversal_of_entry_id IS NULL
+         AND NOT EXISTS (SELECT 1 FROM journal_entries r WHERE r.reversal_of_entry_id = je.id AND r.status = 'posted')`,
+    )
+    .all() as Array<{
+    cash_line_id: string;
+    party_id: string;
+    party_name: string;
+    contract_id: string | null;
+    contract_title: string | null;
+    amt_cents: bigint;
+    entry_date: string;
+  }>;
+
+  const pendingAllocations: Array<{
+    partyId: string;
+    partyName: string;
+    contractTitle: string;
+    milestoneTitle: string;
+    itemLineId: string;
+    cashLineId: string;
+    suggestedYuan: string;
+    receiptDate: string;
+    headline: string;
+    impactPreview: string;
+  }> = [];
+
+  for (const cl of cashLines) {
+    const used = (
+      handle.db
+        .prepare(`SELECT COALESCE(SUM(allocated_cents), 0) AS s FROM settlement_allocations WHERE cash_line_id = ?`)
+        .get(cl.cash_line_id) as { s: bigint }
+    ).s;
+    const cashRem = cl.amt_cents - used;
+    if (cashRem <= 0n) continue;
+
+    const item = handle.db
+      .prepare(
+        `SELECT jl.id AS item_line_id, jl.amount_cents,
+                COALESCE(m.title, c.title, '应收账款') AS ms_title,
+                COALESCE(c.title, '对应合同') AS ctr_title
+         FROM journal_lines jl
+         JOIN journal_entries je ON je.id = jl.entry_id
+         JOIN accounts a ON a.code = jl.account_code
+         LEFT JOIN contract_milestones m ON m.id = je.milestone_id
+         LEFT JOIN contracts c ON c.id = je.contract_id
+         WHERE je.status = 'posted' AND a.ar_ap_kind = 'ar' AND jl.amount_cents > 0
+           AND je.party_id = ?
+           AND je.reversal_of_entry_id IS NULL
+           AND NOT EXISTS (SELECT 1 FROM journal_entries r WHERE r.reversal_of_entry_id = je.id AND r.status = 'posted')
+         ORDER BY je.entry_date ASC`,
+      )
+      .all(cl.party_id) as Array<{
+      item_line_id: string;
+      amount_cents: bigint;
+      ms_title: string;
+      ctr_title: string;
+    }>;
+
+    for (const it of item) {
+      const itUsed = (
+        handle.db
+          .prepare(`SELECT COALESCE(SUM(allocated_cents), 0) AS s FROM settlement_allocations WHERE item_line_id = ?`)
+          .get(it.item_line_id) as { s: bigint }
+      ).s;
+      const itRem = it.amount_cents - itUsed;
+      if (itRem <= 0n) continue;
+      const suggest = cashRem < itRem ? cashRem : itRem;
+      const sugYuan = (Number(suggest) / 100).toFixed(2);
+      const nextAr = Math.max(0, Number(summary.outstandingReceivableYuan) - Number(sugYuan));
+      pendingAllocations.push({
+        partyId: cl.party_id,
+        partyName: cl.party_name,
+        contractTitle: it.ctr_title,
+        milestoneTitle: it.ms_title,
+        itemLineId: it.item_line_id,
+        cashLineId: cl.cash_line_id,
+        suggestedYuan: sugYuan,
+        receiptDate: cl.entry_date,
+        headline: `把刚收到的 ¥${Number(sugYuan).toLocaleString('zh-CN', { minimumFractionDigits: 2 })} 抵扣到「${it.ctr_title}」${it.ms_title}`,
+        impactPreview: `点完后：这笔回款已归属，待收款从 ¥${Number(summary.outstandingReceivableYuan).toLocaleString('zh-CN', { minimumFractionDigits: 2 })} 减至 ¥${nextAr.toLocaleString('zh-CN', { minimumFractionDigits: 2 })}`,
+      });
+      break;
+    }
+  }
+
+  return { enrichedDrafts, pendingAllocations };
+}
+
 function buildBootstrapPayload(handle: BookHandle) {
   const profile = handle.db
     .prepare(`SELECT legal_name, tax_id, taxpayer_type, filing_cycle, region FROM company_profile WHERE book_id = ?`)
@@ -161,6 +339,10 @@ function buildBootstrapPayload(handle: BookHandle) {
     .prepare(`SELECT period, start_date, end_date FROM accounting_periods WHERE closed = 0 ORDER BY start_date DESC`)
     .all() as Array<{ period: string; start_date: string; end_date: string }>;
 
+  const summary = getFourNumbersSummary(handle);
+  const coverage = ledgerCoverageCheck(handle);
+  const bossTodo = buildBossTodoPayload(handle, summary);
+
   return {
     bookId: handle.bookId,
     profile: profile ?? null,
@@ -168,8 +350,10 @@ function buildBootstrapPayload(handle: BookHandle) {
     contracts: listContracts(handle),
     invoices: listInvoices(handle),
     expenseBatches: listExpenseBatches(handle),
-    summary: getFourNumbersSummary(handle),
-    coverage: ledgerCoverageCheck(handle),
+    summary,
+    coverage,
+    enrichedDrafts: bossTodo.enrichedDrafts,
+    pendingAllocations: bossTodo.pendingAllocations,
     postedEntries,
     openPeriods,
     archives: listArchiveBundles(handle),
@@ -537,6 +721,30 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
         );
         broadcastUpdate('entry_voided');
         sendJson(res, 200, out);
+        return;
+      }
+      if (method === 'POST' && pathname === '/api/human/allocations/allocate') {
+        const b = await readJsonBody(req);
+        const token = issueHumanConfirmation({
+          actorId: String(b.actorId ?? 'local_owner'),
+          authContext: 'local_web_human_confirm',
+          expectedDraftVersion: 1n,
+        });
+        const allocId = allocateSettlementHuman(
+          handle,
+          {
+            direction: 'ar_receipt',
+            partyId: String(b.partyId ?? ''),
+            itemLineId: String(b.itemLineId ?? ''),
+            cashLineId: String(b.cashLineId ?? ''),
+            allocatedCents: parseYuanToCents(String(b.amountYuan ?? '0')),
+            allocatedDate: String(b.allocatedDate ?? new Date().toISOString().slice(0, 10)),
+            reason: '老板在本地活表一键确认抵扣',
+          },
+          token,
+        );
+        broadcastUpdate('settlement_allocated');
+        sendJson(res, 200, { ok: true, allocationId: allocId });
         return;
       }
       if (method === 'POST' && pathname === '/api/human/entries/reverse') {
