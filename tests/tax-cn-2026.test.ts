@@ -201,4 +201,42 @@ describe('China 2026 deterministic VAT rules (small-scale domestic ordinary serv
     assert.equal(excluded.status, 'below_or_equal_threshold');
     assert.equal(excluded.netRollingSalesExTaxCents, '4900000.00');
   });
+
+  it('rejects cross-period mixing (Q1 + Q3 in 2026-Q1), mismatched taxPeriod format, and invalid calendar dates', () => {
+    const crossQuarter = expectUnsupported(calculateSmallScaleVat2026({
+      taxpayerType: 'small_scale',
+      filingCycle: 'quarterly',
+      currency: 'CNY',
+      taxPeriod: '2026-Q1',
+      transactions: [
+        {
+          id: 'q1', label: 'Q1 交易', amountExTaxCents: parseYuanToCents('200000.00'),
+          taxObligationDate: '2026-02-10', isSpecialInvoice: false, transactionScope: 'domestic_ordinary_service',
+        },
+        {
+          id: 'q3', label: 'Q3 交易误混入', amountExTaxCents: parseYuanToCents('150000.00'),
+          taxObligationDate: '2026-08-10', isSpecialInvoice: false, transactionScope: 'domestic_ordinary_service',
+        },
+      ],
+    }));
+    assert.equal(crossQuarter.reasonCode, 'TRANSACTION_PERIOD_MISMATCH');
+
+    const badFormat = expectUnsupported(calculateSmallScaleVat2026({
+      taxpayerType: 'small_scale', filingCycle: 'quarterly', currency: 'CNY', taxPeriod: '2026-02',
+      transactions: [{
+        id: 't1', label: 't1', amountExTaxCents: 10000n, taxObligationDate: '2026-02-01',
+        isSpecialInvoice: false, transactionScope: 'domestic_ordinary_service',
+      }],
+    }));
+    assert.equal(badFormat.reasonCode, 'INVALID_TAX_PERIOD');
+
+    const badDate = expectUnsupported(calculateSmallScaleVat2026({
+      taxpayerType: 'small_scale', filingCycle: 'quarterly', currency: 'CNY', taxPeriod: '2026-Q1',
+      transactions: [{
+        id: 't1', label: 't1', amountExTaxCents: 10000n, taxObligationDate: '2026-02-30',
+        isSpecialInvoice: false, transactionScope: 'domestic_ordinary_service',
+      }],
+    }));
+    assert.equal(badDate.reasonCode, 'INVALID_OR_MISSING_OBLIGATION_DATE');
+  });
 });

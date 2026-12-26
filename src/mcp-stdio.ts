@@ -212,11 +212,82 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
   },
 ];
 
+function assertAllowedKeys(obj: Record<string, unknown>, allowed: readonly string[], context: string): void {
+  const allowedSet = new Set(allowed);
+  for (const key of Object.keys(obj)) {
+    if (!allowedSet.has(key)) {
+      throw new Error(`invalid parameter "${key}" for ${context} (additionalProperties=false)`);
+    }
+  }
+}
+
+function requireObject(val: unknown, label: string): Record<string, unknown> {
+  if (typeof val !== 'object' || val === null || Array.isArray(val)) {
+    throw new Error(`parameter "${label}" must be a JSON object`);
+  }
+  return val as Record<string, unknown>;
+}
+
+function requireString(obj: Record<string, unknown>, key: string, allowEmpty = false): string {
+  const val = obj[key];
+  if (typeof val !== 'string') {
+    throw new Error(`parameter "${key}" must be a string`);
+  }
+  if (!allowEmpty && val.trim().length === 0) {
+    throw new Error(`parameter "${key}" must be a non-empty string`);
+  }
+  return val;
+}
+
+function optionalString(obj: Record<string, unknown>, key: string): string | undefined {
+  if (!(key in obj) || obj[key] === undefined) return undefined;
+  const val = obj[key];
+  if (typeof val !== 'string') {
+    throw new Error(`parameter "${key}" must be a string`);
+  }
+  return val;
+}
+
+function requireBoolean(obj: Record<string, unknown>, key: string): boolean {
+  const val = obj[key];
+  if (typeof val !== 'boolean') {
+    throw new Error(`parameter "${key}" must be a boolean (string/number coercion forbidden)`);
+  }
+  return val;
+}
+
+function optionalBoolean(obj: Record<string, unknown>, key: string): boolean | undefined {
+  if (!(key in obj) || obj[key] === undefined) return undefined;
+  const val = obj[key];
+  if (typeof val !== 'boolean') {
+    throw new Error(`parameter "${key}" must be a boolean (string/number coercion forbidden)`);
+  }
+  return val;
+}
+
+function requireEnum<T extends string>(obj: Record<string, unknown>, key: string, values: readonly T[]): T {
+  const val = requireString(obj, key);
+  if (!values.includes(val as T)) {
+    throw new Error(`parameter "${key}" must be one of: ${values.join(', ')}`);
+  }
+  return val as T;
+}
+
+function requireArray(obj: Record<string, unknown>, key: string): unknown[] {
+  const val = obj[key];
+  if (!Array.isArray(val)) {
+    throw new Error(`parameter "${key}" must be an array`);
+  }
+  return val;
+}
+
 export function handleMcpToolCall(
   handle: BookHandle,
   name: string,
-  args: Record<string, unknown>,
+  rawArgs: unknown,
 ): unknown {
+  const args = requireObject(rawArgs ?? {}, 'arguments');
+
   // Hard defense-in-depth rejection of forbidden privilege/path parameters on EVERY tool
   for (const forbidden of ['confirmed_by', 'confirmedBy', 'file_path', 'filePath', 'repo_path', 'repoPath']) {
     if (forbidden in args) {
@@ -226,51 +297,76 @@ export function handleMcpToolCall(
 
   switch (name) {
     case 'legal_review_contract':
+      assertAllowedKeys(args, ['contract_id', 'contract_text'], name);
       return legalReviewContract(handle, {
-        contractId: String(args.contract_id ?? ''),
-        contractText: String(args.contract_text ?? ''),
+        contractId: requireString(args, 'contract_id'),
+        contractText: requireString(args, 'contract_text', true),
       });
     case 'ip_check_contract_background_ip':
+      assertAllowedKeys(args, ['contract_id', 'contract_text'], name);
       return ipCheckContractBackgroundIp(handle, {
-        contractId: String(args.contract_id ?? ''),
-        contractText: String(args.contract_text ?? ''),
+        contractId: requireString(args, 'contract_id'),
+        contractText: requireString(args, 'contract_text', true),
       });
     case 'ip_get_checklists':
+      assertAllowedKeys(args, ['business_description'], name);
       return {
         softCopyrightChecklist: generateSoftCopyrightChecklist(),
-        trademarkChecklist: generateTrademarkChecklist(
-          typeof args.business_description === 'string' ? args.business_description : undefined,
-        ),
+        trademarkChecklist: generateTrademarkChecklist(optionalString(args, 'business_description')),
       };
     case 'tax_advise_invoice': {
-      const txs = Array.isArray(args.transactions) ? args.transactions : [];
+      assertAllowedKeys(
+        args,
+        ['buyer_name', 'item_name_suggestion', 'taxpayer_type', 'filing_cycle', 'currency', 'tax_period', 'transactions'],
+        name,
+      );
+      const txs = requireArray(args, 'transactions');
       return taxAdviseInvoice({
-        buyerName: String(args.buyer_name ?? ''),
-        itemNameSuggestion: String(args.item_name_suggestion ?? ''),
+        buyerName: requireString(args, 'buyer_name'),
+        itemNameSuggestion: requireString(args, 'item_name_suggestion'),
         vatInput: {
-          taxpayerType: args.taxpayer_type === 'general' ? 'general' : 'small_scale',
-          filingCycle: args.filing_cycle === 'monthly' ? 'monthly' : 'quarterly',
-          currency: String(args.currency ?? 'CNY'),
-          taxPeriod: String(args.tax_period ?? ''),
-          transactions: txs.map((t) => {
-            const o = t as Record<string, unknown>;
+          taxpayerType: requireEnum(args, 'taxpayer_type', ['small_scale', 'general'] as const),
+          filingCycle: requireEnum(args, 'filing_cycle', ['monthly', 'quarterly'] as const),
+          currency: requireString(args, 'currency'),
+          taxPeriod: requireString(args, 'tax_period'),
+          transactions: txs.map((t, idx) => {
+            const o = requireObject(t, `transactions[${idx}]`);
+            assertAllowedKeys(
+              o,
+              [
+                'id',
+                'label',
+                'amount_ex_tax_yuan',
+                'tax_obligation_date',
+                'is_special_invoice',
+                'is_uninvoiced',
+                'waive_exemption',
+                'waive_reduction',
+                'transaction_scope',
+              ],
+              `transactions[${idx}]`,
+            );
+            const isUninvoiced = optionalBoolean(o, 'is_uninvoiced');
+            const waiveExemption = optionalBoolean(o, 'waive_exemption');
+            const waiveReduction = optionalBoolean(o, 'waive_reduction');
             return {
-              id: String(o.id ?? ''),
-              label: String(o.label ?? ''),
-              amountExTaxCents: parseYuanToCents(String(o.amount_ex_tax_yuan ?? '0')),
-              taxObligationDate: String(o.tax_obligation_date ?? ''),
-              isSpecialInvoice: Boolean(o.is_special_invoice),
-              isUninvoiced: Boolean(o.is_uninvoiced),
-              waiveExemption: Boolean(o.waive_exemption),
-              waiveReduction: Boolean(o.waive_reduction),
-              transactionScope: String(o.transaction_scope ?? 'other') as TransactionScope,
+              id: requireString(o, 'id'),
+              label: requireString(o, 'label'),
+              amountExTaxCents: parseYuanToCents(requireString(o, 'amount_ex_tax_yuan')),
+              taxObligationDate: requireString(o, 'tax_obligation_date'),
+              isSpecialInvoice: requireBoolean(o, 'is_special_invoice'),
+              ...(isUninvoiced !== undefined ? { isUninvoiced } : {}),
+              ...(waiveExemption !== undefined ? { waiveExemption } : {}),
+              ...(waiveReduction !== undefined ? { waiveReduction } : {}),
+              transactionScope: requireString(o, 'transaction_scope') as TransactionScope,
             };
           }),
         },
       });
     }
     case 'tax_check_5m_threshold': {
-      const periodKind: FilingCycle = args.period_kind === 'monthly' ? 'monthly' : 'quarterly';
+      assertAllowedKeys(args, ['period_kind'], name);
+      const periodKind: FilingCycle = requireEnum(args, 'period_kind', ['monthly', 'quarterly'] as const);
       const rows = handle.db
         .prepare(
           `SELECT tax_period, period_kind, verified_taxable_sales_ex_tax_cents, excluded_occasional_sales_cents, is_amended, verified_by
@@ -296,33 +392,60 @@ export function handleMcpToolCall(
         })),
       );
     }
-    case 'einvoice_ingest_controlled':
+    case 'einvoice_ingest_controlled': {
+      assertAllowedKeys(args, ['import_id', 'contract_id', 'milestone_id'], name);
+      const contractId = optionalString(args, 'contract_id');
+      const milestoneId = optionalString(args, 'milestone_id');
       return ingestEInvoiceByImportId(handle, {
-        importId: String(args.import_id ?? ''),
-        ...(typeof args.contract_id === 'string' ? { contractId: args.contract_id } : {}),
-        ...(typeof args.milestone_id === 'string' ? { milestoneId: args.milestone_id } : {}),
+        importId: requireString(args, 'import_id'),
+        ...(contractId !== undefined ? { contractId } : {}),
+        ...(milestoneId !== undefined ? { milestoneId } : {}),
         actorKind: 'mcp_tool',
         actorId: 'mcp_stdio',
       });
+    }
     case 'ledger_create_draft': {
-      const rawLines = Array.isArray(args.lines) ? args.lines : [];
+      assertAllowedKeys(
+        args,
+        [
+          'period',
+          'entry_date',
+          'description',
+          'source_type',
+          'source_id',
+          'source_event',
+          'party_id',
+          'contract_id',
+          'milestone_id',
+          'document_id',
+          'lines',
+        ],
+        name,
+      );
+      const rawLines = requireArray(args, 'lines');
+      const partyId = optionalString(args, 'party_id') ?? null;
+      const contractId = optionalString(args, 'contract_id') ?? null;
+      const milestoneId = optionalString(args, 'milestone_id') ?? null;
+      const documentId = optionalString(args, 'document_id') ?? null;
       const res = createDraftEntry(handle, {
-        period: String(args.period ?? ''),
-        entryDate: String(args.entry_date ?? ''),
-        description: String(args.description ?? ''),
-        sourceType: String(args.source_type ?? ''),
-        sourceId: String(args.source_id ?? ''),
-        sourceEvent: String(args.source_event ?? ''),
-        partyId: typeof args.party_id === 'string' ? args.party_id : null,
-        contractId: typeof args.contract_id === 'string' ? args.contract_id : null,
-        milestoneId: typeof args.milestone_id === 'string' ? args.milestone_id : null,
-        documentId: typeof args.document_id === 'string' ? args.document_id : null,
-        lines: rawLines.map((l) => {
-          const o = l as Record<string, unknown>;
+        period: requireString(args, 'period'),
+        entryDate: requireString(args, 'entry_date'),
+        description: requireString(args, 'description'),
+        sourceType: requireString(args, 'source_type'),
+        sourceId: requireString(args, 'source_id'),
+        sourceEvent: requireString(args, 'source_event'),
+        partyId,
+        contractId,
+        milestoneId,
+        documentId,
+        lines: rawLines.map((l, idx) => {
+          const o = requireObject(l, `lines[${idx}]`);
+          assertAllowedKeys(o, ['account_code', 'amount_yuan_signed', 'memo'], `lines[${idx}]`);
+          const memo = optionalString(o, 'memo');
           return {
-            accountCode: String(o.account_code ?? ''),
-            amountCents: parseYuanToCents(String(o.amount_yuan_signed ?? '0')),
-            ...(typeof o.memo === 'string' ? { memo: o.memo } : {}),
+            accountCode: requireString(o, 'account_code'),
+            amountCents: parseYuanToCents(requireString(o, 'amount_yuan_signed')),
+            ...(memo !== undefined ? { memo } : {}),
           };
         }),
         actorKind: 'mcp_tool',
@@ -337,18 +460,19 @@ export function handleMcpToolCall(
         notice: '草稿已创建；AI/MCP 无权过账，须由用户在独立本地人工入口核对草稿版本后确认过账。',
       };
     }
-    case 'ledger_get_summary':
-      return getFourNumbersSummary(
-        handle,
-        typeof args.contract_id === 'string' ? { contractId: args.contract_id } : undefined,
-      );
+    case 'ledger_get_summary': {
+      assertAllowedKeys(args, ['contract_id'], name);
+      const contractId = optionalString(args, 'contract_id');
+      return getFourNumbersSummary(handle, contractId !== undefined ? { contractId } : undefined);
+    }
     case 'ledger_coverage_check':
+      assertAllowedKeys(args, [], name);
       return ledgerCoverageCheck(handle);
-    case 'export_handover_pack':
-      return exportLocalHandoverPack(
-        handle,
-        typeof args.out_dir_name === 'string' ? { outDirName: args.out_dir_name } : undefined,
-      );
+    case 'export_handover_pack': {
+      assertAllowedKeys(args, ['out_dir_name'], name);
+      const outDirName = optionalString(args, 'out_dir_name');
+      return exportLocalHandoverPack(handle, outDirName !== undefined ? { outDirName } : undefined);
+    }
     default:
       throw new Error(`unknown or forbidden MCP tool: ${name}`);
   }

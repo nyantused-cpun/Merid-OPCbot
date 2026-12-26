@@ -136,6 +136,8 @@ export type VatCalculationResult =
         | 'UNSUPPORTED_CURRENCY'
         | 'UNSUPPORTED_TRANSACTION_SCOPE'
         | 'INVALID_OR_MISSING_OBLIGATION_DATE'
+        | 'INVALID_TAX_PERIOD'
+        | 'TRANSACTION_PERIOD_MISMATCH'
         | 'POLICY_DATE_OUT_OF_WINDOW'
         | 'INVALID_AMOUNT'
         | 'MIXED_POLICY_VERSIONS'
@@ -154,6 +156,39 @@ export function isValidIsoDate(d: string): boolean {
   const parsed = new Date(`${d}T00:00:00Z`);
   if (Number.isNaN(parsed.getTime())) return false;
   return parsed.toISOString().slice(0, 10) === d;
+}
+
+const QUARTERLY_PERIOD_RE = /^(\d{4})-Q([1-4])$/;
+const MONTHLY_PERIOD_RE = /^(\d{4})-(0[1-9]|1[0-2])$/;
+
+export function parseTaxPeriodRange(
+  taxPeriod: string,
+  filingCycle: FilingCycle,
+): { startDate: string; endDate: string } | null {
+  if (typeof taxPeriod !== 'string') return null;
+  const trimmed = taxPeriod.trim();
+  if (filingCycle === 'quarterly') {
+    const m = QUARTERLY_PERIOD_RE.exec(trimmed);
+    if (!m) return null;
+    const year = Number(m[1]);
+    const quarter = Number(m[2]);
+    const startMonth = (quarter - 1) * 3 + 1;
+    const endMonth = startMonth + 2;
+    const lastDay = new Date(Date.UTC(year, endMonth, 0)).getUTCDate();
+    return {
+      startDate: `${m[1]}-${String(startMonth).padStart(2, '0')}-01`,
+      endDate: `${m[1]}-${String(endMonth).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`,
+    };
+  }
+  const m = MONTHLY_PERIOD_RE.exec(trimmed);
+  if (!m) return null;
+  const year = Number(m[1]);
+  const month = Number(m[2]);
+  const lastDay = new Date(Date.UTC(year, month, 0)).getUTCDate();
+  return {
+    startDate: `${m[1]}-${m[2]}-01`,
+    endDate: `${m[1]}-${m[2]}-${String(lastDay).padStart(2, '0')}`,
+  };
 }
 
 export function lookupPolicyVersion(taxObligationDate: string): PolicyRuleVersion | null {
@@ -199,6 +234,16 @@ export function calculateSmallScaleVat2026(input: VatCalculationInput): VatCalcu
     };
   }
 
+  const periodRange = parseTaxPeriodRange(input.taxPeriod, input.filingCycle);
+  if (!periodRange) {
+    return {
+      status: 'unsupported_requires_manual_review',
+      reasonCode: 'INVALID_TAX_PERIOD',
+      reason: `所属期 "${input.taxPeriod}" 与申报周期 ${input.filingCycle} 格式不匹配（季度须为 YYYY-Q1~Q4，月度须为 YYYY-01~12）。`,
+      disclaimer: COMPLIANCE_DISCLAIMER,
+    };
+  }
+
   let matchedPolicy: PolicyRuleVersion | null = null;
   let totalExTaxCents = 0n;
 
@@ -226,6 +271,15 @@ export function calculateSmallScaleVat2026(input: VatCalculationInput): VatCalcu
         status: 'unsupported_requires_manual_review',
         reasonCode: 'INVALID_OR_MISSING_OBLIGATION_DATE',
         reason: `交易 ${tx.id} 缺少合法的纳税义务发生日（YYYY-MM-DD）；不可用收款日、系统日期或合同阶段替代。`,
+        disclaimer: COMPLIANCE_DISCLAIMER,
+      };
+    }
+
+    if (tx.taxObligationDate < periodRange.startDate || tx.taxObligationDate > periodRange.endDate) {
+      return {
+        status: 'unsupported_requires_manual_review',
+        reasonCode: 'TRANSACTION_PERIOD_MISMATCH',
+        reason: `交易 ${tx.id} 纳税义务发生日 ${tx.taxObligationDate} 不在所填所属期 ${input.taxPeriod}（${periodRange.startDate} 至 ${periodRange.endDate}）内；严禁把不同所属期的交易合并估算。`,
         disclaimer: COMPLIANCE_DISCLAIMER,
       };
     }

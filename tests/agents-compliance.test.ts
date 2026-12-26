@@ -77,8 +77,51 @@ describe('Digital employees compliance boundaries & MCP isolation', () => {
     try {
       seedDefaultAccounts(book);
       assert.throws(() => handleMcpToolCall(book, 'ledger_post_draft', {}), /unknown or forbidden/);
+      assert.throws(() => handleMcpToolCall(book, 'void_draft_human', {}), /unknown or forbidden/);
       assert.throws(() => handleMcpToolCall(book, 'einvoice_ingest_controlled', { import_id: 'x', file_path: '/etc/passwd' }), /forbidden parameter/);
       assert.throws(() => handleMcpToolCall(book, 'ledger_create_draft', { confirmed_by: 'self' }), /forbidden parameter/);
+
+      // Strict schema type checks: NO string->boolean coercion, NO missing amount default to 0, NO extra keys!
+      assert.throws(() => handleMcpToolCall(book, 'tax_advise_invoice', {
+        buyer_name: '测试',
+        item_name_suggestion: '服务',
+        taxpayer_type: 'small_scale',
+        filing_cycle: 'quarterly',
+        currency: 'CNY',
+        tax_period: '2026-Q1',
+        transactions: [{
+          id: 't1', label: 's', amount_ex_tax_yuan: '50000.00', tax_obligation_date: '2026-02-01',
+          is_special_invoice: 'false', transaction_scope: 'domestic_ordinary_service',
+        }],
+      }), /must be a boolean/);
+
+      assert.throws(() => handleMcpToolCall(book, 'tax_advise_invoice', {
+        buyer_name: '测试',
+        item_name_suggestion: '服务',
+        taxpayer_type: 'small_scale',
+        filing_cycle: 'quarterly',
+        currency: 'CNY',
+        tax_period: '2026-Q1',
+        transactions: [{
+          id: 't1', label: 's', amount_ex_tax_yuan: '50000.00', tax_obligation_date: '2026-02-01',
+          is_special_invoice: true, waive_reduction: 'false', transaction_scope: 'domestic_ordinary_service',
+        }],
+      }), /must be a boolean/);
+
+      assert.throws(() => handleMcpToolCall(book, 'tax_advise_invoice', {
+        buyer_name: '测试',
+        item_name_suggestion: '服务',
+        taxpayer_type: 'small_scale',
+        filing_cycle: 'quarterly',
+        currency: 'CNY',
+        tax_period: '2026-Q1',
+        transactions: [{
+          id: 't1', label: 's', tax_obligation_date: '2026-02-01',
+          is_special_invoice: false, transaction_scope: 'domestic_ordinary_service',
+        }],
+      }), /amount_ex_tax_yuan/);
+
+      assert.throws(() => handleMcpToolCall(book, 'ledger_get_summary', { unexpected_key: '1' }), /additionalProperties=false/);
     } finally {
       book.close();
       rmSync(dir, { recursive: true, force: true });

@@ -8,15 +8,19 @@
 
 import { backupBook, openBook, restoreBook } from './db.js';
 import {
+  allocateSettlementHuman,
   closePeriodHuman,
   ensureAccountingPeriod,
   getFourNumbersSummary,
+  getJournalEntryDetail,
   issueHumanConfirmation,
   ledgerCoverageCheck,
   postDraftEntryHuman,
   reversePostedEntryHuman,
   seedDefaultAccounts,
+  voidDraftEntryHuman,
 } from './ledger.js';
+import { parseYuanToCents } from './money.js';
 import { ingestEInvoiceByImportId, registerControlledImport } from './einvoice-xml.js';
 import { exportLocalHandoverPack } from './export.js';
 import { runOfflineDemo } from './demo.js';
@@ -87,6 +91,94 @@ async function main(): Promise<void> {
           actorId: getArg(argv, '--actor') ?? 'local_operator',
         });
         printJson(res);
+      } finally {
+        book.close();
+      }
+      return;
+    }
+
+    case 'inspect-draft': {
+      const entryId = getArg(argv, '--entry-id');
+      if (!entryId) throw new Error('inspect-draft requires --entry-id <id>');
+      const book = openBook(dataDir);
+      try {
+        printJson(getJournalEntryDetail(book, entryId));
+      } finally {
+        book.close();
+      }
+      return;
+    }
+
+    case 'void-draft-human': {
+      const entryId = getArg(argv, '--entry-id');
+      const expectedVer = getArg(argv, '--expected-version');
+      const reason = getArg(argv, '--reason');
+      const actor = getArg(argv, '--actor');
+      const ack = argv.includes('--confirm-human');
+      if (!entryId || !expectedVer || !reason || !actor || !ack) {
+        throw new Error(
+          'void-draft-human requires --entry-id <id> --expected-version <bigint> --reason <text> --actor <name> --confirm-human',
+        );
+      }
+      const book = openBook(dataDir);
+      try {
+        const token = issueHumanConfirmation({
+          actorId: actor,
+          authContext: process.stdin.isTTY ? 'local_cli_tty' : 'local_cli_explicit_confirm',
+          expectedDraftVersion: BigInt(expectedVer),
+        });
+        printJson(voidDraftEntryHuman(book, { entryId, reason }, token));
+      } finally {
+        book.close();
+      }
+      return;
+    }
+
+    case 'allocate-human': {
+      const direction = getArg(argv, '--direction');
+      const partyId = getArg(argv, '--party-id');
+      const itemLineId = getArg(argv, '--item-line-id');
+      const cashLineId = getArg(argv, '--cash-line-id');
+      const amount = getArg(argv, '--amount');
+      const date = getArg(argv, '--date');
+      const reason = getArg(argv, '--reason');
+      const actor = getArg(argv, '--actor');
+      const ack = argv.includes('--confirm-human');
+      if (
+        (direction !== 'ar_receipt' && direction !== 'ap_payment') ||
+        !partyId ||
+        !itemLineId ||
+        !cashLineId ||
+        !amount ||
+        !date ||
+        !actor ||
+        !ack
+      ) {
+        throw new Error(
+          'allocate-human requires --direction <ar_receipt|ap_payment> --party-id <id> --item-line-id <id> --cash-line-id <id> --amount <yuan> --date <YYYY-MM-DD> --actor <name> --confirm-human [--reason <text>]',
+        );
+      }
+      const book = openBook(dataDir);
+      try {
+        const token = issueHumanConfirmation({
+          actorId: actor,
+          authContext: process.stdin.isTTY ? 'local_cli_tty' : 'local_cli_explicit_confirm',
+          expectedDraftVersion: 1n,
+        });
+        const allocId = allocateSettlementHuman(
+          book,
+          {
+            direction,
+            partyId,
+            itemLineId,
+            cashLineId,
+            allocatedCents: parseYuanToCents(amount),
+            allocatedDate: date,
+            ...(reason ? { reason } : {}),
+          },
+          token,
+        );
+        printJson({ ok: true, allocationId: allocId });
       } finally {
         book.close();
       }
@@ -234,6 +326,9 @@ async function main(): Promise<void> {
   opcbot init [--data-dir ./data]
   opcbot stage-einvoice --file <xml> [--data-dir ./data]
   opcbot ingest-einvoice --import-id <id> [--data-dir ./data]
+  opcbot inspect-draft --entry-id <id> [--data-dir ./data]
+  opcbot void-draft-human --entry-id <id> --expected-version <v> --reason <text> --actor <name> --confirm-human
+  opcbot allocate-human --direction <ar_receipt|ap_payment> --party-id <id> --item-line-id <id> --cash-line-id <id> --amount <yuan> --date <YYYY-MM-DD> --actor <name> --confirm-human [--reason <text>]
   opcbot post-human --entry-id <id> --expected-version <v> --actor <name> --confirm-human
   opcbot close-period --period <period> --actor <name> --confirm-human
   opcbot reverse-human --entry-id <id> --period <open> --date <YYYY-MM-DD> --reason <text> --actor <name> --confirm-human

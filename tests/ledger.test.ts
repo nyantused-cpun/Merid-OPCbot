@@ -14,6 +14,7 @@ import {
   ensureAccountingPeriod,
   getAccountBalances,
   getFourNumbersSummary,
+  getJournalEntryDetail,
   HumanApprovalRequiredError,
   IdempotencyConflictError,
   issueHumanConfirmation,
@@ -23,6 +24,7 @@ import {
   reversePostedEntryHuman,
   seedDefaultAccounts,
   updateDraftDescription,
+  voidDraftEntryHuman,
 } from '../src/ledger.js';
 import { ingestEInvoiceByImportId, registerControlledImport } from '../src/einvoice-xml.js';
 import { parseYuanToCents } from '../src/money.js';
@@ -368,6 +370,66 @@ describe('Ledger core, four-number separation, immutability, concurrency, and re
       assert.equal(cov.missingEntries.length, 0);
       assert.equal(cov.informationalHints.length, 1);
       assert.equal(cov.informationalHints[0]!.kind, 'signed_unfulfilled_milestone');
+    });
+  });
+
+  it('voidDraftEntryHuman unblocks close-period, frees squatted source triple, preserves audit log, and exposes full draft lines', () => {
+    withTempBook(({ book }) => {
+      const partyId = createParty(book, { kind: 'customer', name: '作废草稿测试' });
+      const badDraft = createDraftEntry(book, {
+        period: '2026-Q1', entryDate: '2026-02-01', description: 'AI 错误草稿',
+        sourceType: 'ms', sourceId: 'ms_squat', sourceEvent: 'rec', partyId,
+        lines: [
+          { accountCode: '1122', amountCents: 99999n, memo: '错误金额' },
+          { accountCode: '6001', amountCents: -99999n, memo: '错误收入' },
+        ],
+        actorKind: 'mcp_tool', actorId: 'mcp_stdio',
+      });
+
+      // Human can inspect full draft accounts & exact yuan amounts via both detail & check
+      const detail = getJournalEntryDetail(book, badDraft.entryId);
+      assert.equal(detail.lines.length, 2);
+      assert.equal(detail.lines[0]!.accountCode, '1122');
+      assert.equal(detail.lines[0]!.direction, '借');
+      assert.equal(detail.lines[0]!.amountYuan, '999.99');
+
+      const cov = ledgerCoverageCheck(book);
+      assert.equal(cov.draftEntriesPendingApproval.length, 1);
+      assert.equal(cov.draftEntriesPendingApproval[0]!.sourceTriple, 'ms|ms_squat|rec');
+      assert.equal(cov.draftEntriesPendingApproval[0]!.lines.length, 2);
+      assert.equal(cov.draftEntriesPendingApproval[0]!.lines[0]!.amountYuan, '999.99');
+
+      // Cannot close period while draft exists
+      const v1 = issueHumanConfirmation({ actorId: 'owner', authContext: 'human_test_harness', expectedDraftVersion: 1n });
+      assert.throws(() => closePeriodHuman(book, '2026-Q1', v1), /draft entries remain/);
+
+      // Version mismatch on void rejected
+      const wrongVer = issueHumanConfirmation({ actorId: 'owner', authContext: 'human_test_harness', expectedDraftVersion: 99n });
+      assert.throws(() => voidDraftEntryHuman(book, { entryId: badDraft.entryId, reason: 'bad version' }, wrongVer), /draft version mismatch/);
+
+      // Void with exact version succeeds and frees source triple
+      const voided = voidDraftEntryHuman(book, { entryId: badDraft.entryId, reason: 'AI 金额错误，作废重开' }, v1);
+      assert.equal(voided.voided, true);
+      assert.equal(voided.releasedSourceTriple, 'ms|ms_squat|rec');
+
+      // Audit log recorded permanent void record
+      const audit = book.db.prepare(`SELECT event_type, actor_id FROM audit_log WHERE event_type = 'journal_draft_voided'`).get() as { event_type: string; actor_id: string } | undefined;
+      assert.equal(audit?.event_type, 'journal_draft_voided');
+      assert.equal(audit?.actor_id, 'owner');
+
+      // Human can now reuse the source triple cleanly and post & close period
+      const realDraft = createDraftEntry(book, {
+        period: '2026-Q1', entryDate: '2026-02-01', description: '人工正确凭证',
+        sourceType: 'ms', sourceId: 'ms_squat', sourceEvent: 'rec', partyId,
+        lines: [{ accountCode: '1122', amountCents: 10000n }, { accountCode: '6001', amountCents: -10000n }],
+      });
+      postDraftEntryHuman(book, realDraft.entryId, v1);
+
+      // Cannot void a posted entry
+      assert.throws(() => voidDraftEntryHuman(book, { entryId: realDraft.entryId, reason: 'try void posted' }, v1), /cannot void/);
+
+      // Closing period now succeeds!
+      closePeriodHuman(book, '2026-Q1', v1);
     });
   });
 });

@@ -532,6 +532,184 @@ export function updateDraftDescription(
 }
 
 /**
+ * Returns full details of a journal entry (draft or posted), including line accounts,
+ * debit/credit directions, exact yuan amounts, and source triple for human review.
+ */
+export interface JournalEntryDetail {
+  entryId: string;
+  period: string;
+  entryDate: string;
+  description: string;
+  status: 'draft' | 'posted';
+  draftVersion: string;
+  currency: string;
+  sourceType: string;
+  sourceId: string;
+  sourceEvent: string;
+  partyId: string | null;
+  contractId: string | null;
+  milestoneId: string | null;
+  documentId: string | null;
+  lines: Array<{
+    lineId: string;
+    lineNo: number;
+    accountCode: string;
+    accountName: string;
+    direction: '借' | '贷';
+    amountYuan: string;
+    signedAmountYuan: string;
+    memo: string | null;
+  }>;
+}
+
+export function getJournalEntryDetail(handle: BookHandle, entryId: string): JournalEntryDetail {
+  const header = handle.db
+    .prepare(
+      `SELECT id, period, entry_date, description, status, draft_version, currency,
+              source_type, source_id, source_event, party_id, contract_id, milestone_id, document_id
+       FROM journal_entries WHERE id = ?`,
+    )
+    .get(entryId) as
+    | {
+        id: string;
+        period: string;
+        entry_date: string;
+        description: string;
+        status: 'draft' | 'posted';
+        draft_version: bigint;
+        currency: string;
+        source_type: string;
+        source_id: string;
+        source_event: string;
+        party_id: string | null;
+        contract_id: string | null;
+        milestone_id: string | null;
+        document_id: string | null;
+      }
+    | undefined;
+
+  if (!header) {
+    throw new Error(`journal entry not found: ${entryId}`);
+  }
+
+  const lines = handle.db
+    .prepare(
+      `SELECT jl.id, jl.line_no, jl.account_code, a.name AS account_name, jl.amount_cents, jl.memo
+       FROM journal_lines jl
+       JOIN accounts a ON a.code = jl.account_code
+       WHERE jl.entry_id = ?
+       ORDER BY jl.line_no`,
+    )
+    .all(entryId) as Array<{
+    id: string;
+    line_no: bigint;
+    account_code: string;
+    account_name: string;
+    amount_cents: bigint;
+    memo: string | null;
+  }>;
+
+  return {
+    entryId: header.id,
+    period: header.period,
+    entryDate: header.entry_date,
+    description: header.description,
+    status: header.status,
+    draftVersion: header.draft_version.toString(),
+    currency: header.currency,
+    sourceType: header.source_type,
+    sourceId: header.source_id,
+    sourceEvent: header.source_event,
+    partyId: header.party_id,
+    contractId: header.contract_id,
+    milestoneId: header.milestone_id,
+    documentId: header.document_id,
+    lines: lines.map((l) => ({
+      lineId: l.id,
+      lineNo: Number(l.line_no),
+      accountCode: l.account_code,
+      accountName: l.account_name,
+      direction: l.amount_cents > 0n ? '借' : '贷',
+      amountYuan: formatCentsToYuan(l.amount_cents > 0n ? l.amount_cents : -l.amount_cents),
+      signedAmountYuan: formatCentsToYuan(l.amount_cents),
+      memo: l.memo,
+    })),
+  };
+}
+
+/**
+ * Human-only discard/void of an unposted DRAFT journal entry.
+ * Removes the draft and its lines so:
+ *   1. Accounting period closing is unblocked.
+ *   2. Any (source_type, source_id, source_event) key squatted by a wrong/AI draft is released.
+ *   3. An immutable `journal_draft_voided` audit record is preserved in append-only audit_log.
+ * Posted entries remain physically undeletable via SQLite triggers.
+ */
+export function voidDraftEntryHuman(
+  handle: BookHandle,
+  params: { entryId: string; reason: string },
+  confirmation: HumanConfirmationToken,
+): { entryId: string; voided: true; releasedSourceTriple: string } {
+  assertHumanConfirmation(confirmation);
+  const reason = params.reason.trim();
+  if (!reason) {
+    throw new Error('void reason is required');
+  }
+
+  return withWriteTransaction(handle.db, () => {
+    const row = handle.db
+      .prepare(
+        `SELECT id, status, draft_version, period, source_type, source_id, source_event
+         FROM journal_entries WHERE id = ?`,
+      )
+      .get(params.entryId) as
+      | {
+          id: string;
+          status: string;
+          draft_version: bigint;
+          period: string;
+          source_type: string;
+          source_id: string;
+          source_event: string;
+        }
+      | undefined;
+
+    if (!row) {
+      throw new Error(`draft entry not found: ${params.entryId}`);
+    }
+    if (row.status !== 'draft') {
+      throw new Error(`cannot void entry ${params.entryId}: status is ${row.status} (posted entries must use reversal)`);
+    }
+    if (row.draft_version !== confirmation.expectedDraftVersion) {
+      throw new Error(
+        `draft version mismatch for ${params.entryId}: current=${row.draft_version.toString()}, confirmed=${confirmation.expectedDraftVersion.toString()}`,
+      );
+    }
+
+    handle.db.prepare(`DELETE FROM journal_lines WHERE entry_id = ?`).run(row.id);
+    handle.db.prepare(`DELETE FROM journal_entries WHERE id = ? AND status = 'draft'`).run(row.id);
+
+    const releasedSourceTriple = `${row.source_type}|${row.source_id}|${row.source_event}`;
+    writeAuditLog(handle, {
+      eventType: 'journal_draft_voided',
+      actorKind: 'human',
+      actorId: confirmation.actorId,
+      targetType: 'journal_entry',
+      targetId: row.id,
+      detail: {
+        period: row.period,
+        draftVersion: row.draft_version.toString(),
+        releasedSourceTriple,
+        reason,
+        authContext: confirmation.authContext,
+      },
+    });
+
+    return { entryId: row.id, voided: true, releasedSourceTriple };
+  });
+}
+
+/**
  * Posts a draft entry using an independent HumanConfirmationToken bound to exact draftVersion.
  */
 export function postDraftEntryHuman(
@@ -1184,6 +1362,15 @@ export interface CoverageCheckResult {
     period: string;
     draftVersion: string;
     description: string;
+    sourceTriple: string;
+    lines: Array<{
+      lineId: string;
+      accountCode: string;
+      accountName: string;
+      direction: '借' | '贷';
+      amountYuan: string;
+      memo: string | null;
+    }>;
   }>;
   informationalHints: Array<{
     kind: 'signed_unfulfilled_milestone';
@@ -1276,21 +1463,56 @@ export function ledgerCoverageCheck(handle: BookHandle): CoverageCheckResult {
     });
   }
 
-  // Pending drafts awaiting human confirmation
+  // Pending drafts awaiting human confirmation (include full line amounts & accounts for review)
   const drafts = handle.db
     .prepare(
-      `SELECT id, period, draft_version, description FROM journal_entries WHERE status = 'draft' ORDER BY created_at`,
+      `SELECT id, period, draft_version, description, source_type, source_id, source_event
+       FROM journal_entries WHERE status = 'draft' ORDER BY created_at`,
     )
-    .all() as Array<{ id: string; period: string; draft_version: bigint; description: string }>;
+    .all() as Array<{
+    id: string;
+    period: string;
+    draft_version: bigint;
+    description: string;
+    source_type: string;
+    source_id: string;
+    source_event: string;
+  }>;
+
+  const lineStmt = handle.db.prepare(
+    `SELECT jl.id, jl.account_code, a.name AS account_name, jl.amount_cents, jl.memo
+     FROM journal_lines jl
+     JOIN accounts a ON a.code = jl.account_code
+     WHERE jl.entry_id = ?
+     ORDER BY jl.line_no`,
+  );
 
   return {
     missingEntries,
-    draftEntriesPendingApproval: drafts.map((d) => ({
-      entryId: d.id,
-      period: d.period,
-      draftVersion: d.draft_version.toString(),
-      description: d.description,
-    })),
+    draftEntriesPendingApproval: drafts.map((d) => {
+      const lines = lineStmt.all(d.id) as Array<{
+        id: string;
+        account_code: string;
+        account_name: string;
+        amount_cents: bigint;
+        memo: string | null;
+      }>;
+      return {
+        entryId: d.id,
+        period: d.period,
+        draftVersion: d.draft_version.toString(),
+        description: d.description,
+        sourceTriple: `${d.source_type}|${d.source_id}|${d.source_event}`,
+        lines: lines.map((l) => ({
+          lineId: l.id,
+          accountCode: l.account_code,
+          accountName: l.account_name,
+          direction: l.amount_cents > 0n ? '借' : '贷',
+          amountYuan: formatCentsToYuan(l.amount_cents > 0n ? l.amount_cents : -l.amount_cents),
+          memo: l.memo,
+        })),
+      };
+    }),
     informationalHints,
   };
 }
