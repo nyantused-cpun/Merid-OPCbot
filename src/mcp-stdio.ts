@@ -177,6 +177,21 @@ export const MCP_TOOLS: readonly McpToolDefinition[] = [
         contract_amount_yuan: { type: 'string' },
         raw_text: { type: 'string' },
         notes: { type: 'string' },
+        milestones: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              title: { type: 'string' },
+              amount_yuan: { type: 'string' },
+              due_date: { type: 'string' },
+              recognition_rule: { type: 'string' },
+              evidence_required: { type: 'string' },
+            },
+            required: ['title', 'amount_yuan'],
+            additionalProperties: false,
+          },
+        },
         trace_id: { type: 'string' },
         user_prompt: { type: 'string' },
         ai_understanding: { type: 'string' },
@@ -640,12 +655,26 @@ export function handleMcpToolCall(
       assertAllowedKeys(args, [], name);
       return listContracts(handle);
     case 'contract_create_draft': {
-      assertAllowedKeys(args, ['party_id', 'title', 'contract_no', 'contract_amount_yuan', 'raw_text', 'notes', 'trace_id', 'user_prompt', 'ai_understanding'], name);
+      assertAllowedKeys(args, ['party_id', 'title', 'contract_no', 'contract_amount_yuan', 'raw_text', 'notes', 'milestones', 'trace_id', 'user_prompt', 'ai_understanding'], name);
       const contractNo = optionalString(args, 'contract_no');
       const rawText = optionalString(args, 'raw_text');
       const notes = optionalString(args, 'notes');
       const title = requireString(args, 'title');
       const amtYuan = requireString(args, 'contract_amount_yuan');
+      const rawMs = args.milestones === undefined ? undefined : requireArray(args, 'milestones');
+      const milestones = rawMs?.map((m, idx) => {
+        const o = requireObject(m, `milestones[${idx}]`);
+        assertAllowedKeys(o, ['title', 'amount_yuan', 'due_date', 'recognition_rule', 'evidence_required'], `milestones[${idx}]`);
+        const dueDate = optionalString(o, 'due_date');
+        return {
+          seqNo: idx + 1,
+          title: requireString(o, 'title'),
+          amountCents: parseYuanToCents(requireString(o, 'amount_yuan')),
+          ...(dueDate ? { dueDate } : {}),
+          recognitionRule: optionalString(o, 'recognition_rule') ?? '双方确认交付验收后记收入',
+          evidenceRequired: optionalString(o, 'evidence_required') ?? '验收确认记录',
+        };
+      });
       const id = createContractWithMilestones(handle, {
         partyId: requireString(args, 'party_id'),
         title,
@@ -654,6 +683,9 @@ export function handleMcpToolCall(
         status: 'draft',
         ...(rawText ? { rawText } : {}),
         ...(notes ? { notes } : {}),
+        ...(milestones ? { milestones } : {}),
+        actorKind: 'mcp_tool',
+        actorId: 'mcp_stdio',
       });
       const tid = maybeLinkTrace(handle, args, {
         moduleName: '合同', targetType: 'contract', targetId: id,
@@ -875,7 +907,11 @@ export function handleMcpToolCall(
     case 'export_handover_pack': {
       assertAllowedKeys(args, ['out_dir_name'], name);
       const outDirName = optionalString(args, 'out_dir_name');
-      return exportLocalHandoverPack(handle, outDirName !== undefined ? { outDirName } : undefined);
+      return exportLocalHandoverPack(handle, {
+        ...(outDirName !== undefined ? { outDirName } : {}),
+        actorKind: 'mcp_tool',
+        actorId: 'mcp_stdio',
+      });
     }
     case 'trace_record_interaction': {
       assertAllowedKeys(args, ['source_agent', 'user_prompt', 'ai_understanding', 'module_changes'], name);
@@ -973,6 +1009,10 @@ export function startMcpStdioServer(dataDir: string, modules?: Iterable<McpModul
         return;
       }
       if (req.method === 'notifications/initialized') {
+        return;
+      }
+      if (req.method === 'ping') {
+        send({ jsonrpc: '2.0', id, result: {} });
         return;
       }
       if (req.method === 'tools/list') {

@@ -158,9 +158,20 @@ export function recordManualPaperExpenseInvoice(
     contractId?: string;
     expenseCategory?: string;
   },
-): { documentId: string; titleMismatch: boolean; titleMismatchReason: string | null } {
+): { documentId: string; titleMismatch: boolean; titleMismatchReason: string | null; profileMissing: boolean } {
   const invNo = params.invoiceNo.trim();
   if (!invNo) throw new Error('invoice number is required');
+
+  // Cross-channel hard dedup: block paper entry if invoice number already exists (XML or paper)!
+  const dupExisting = handle.db
+    .prepare(
+      `SELECT id, doc_type FROM documents WHERE dedup_namespace = 'cn_einvoice_no' AND dedup_key = ? LIMIT 1`,
+    )
+    .get(invNo) as { id: string; doc_type: string } | undefined;
+  if (dupExisting) {
+    throw new Error(`硬防重拦截：发票号码 ${invNo} 已在发票池存在（${dupExisting.doc_type} / ${dupExisting.id}），禁止跨通道重复登记`);
+  }
+
   const incTax = params.amountExTaxCents + params.taxCents;
   const docId = `doc_paper_${randomUUID().slice(0, 10)}`;
   const profile = handle.db
@@ -169,6 +180,7 @@ export function recordManualPaperExpenseInvoice(
 
   let titleMismatch = false;
   let titleMismatchReason: string | null = null;
+  const profileMissing = !profile;
   if (profile) {
     const norm = (s: string) => s.trim().toLowerCase().replace(/[\s()（）]/g, '');
     if (norm(params.buyerName) !== norm(profile.legal_name)) {
@@ -215,7 +227,7 @@ export function recordManualPaperExpenseInvoice(
       );
   });
 
-  return { documentId: docId, titleMismatch, titleMismatchReason };
+  return { documentId: docId, titleMismatch, titleMismatchReason, profileMissing };
 }
 
 export interface ExpenseBatchItem {
@@ -231,6 +243,7 @@ export interface ExpenseBatchItem {
   totalTaxYuan: string;
   totalIncTaxYuan: string;
   itemCount: number;
+  titleMismatchCount: number;
   invoiceNos: string[];
   note: string | null;
   erpEntryId: string | null;
@@ -253,14 +266,14 @@ export function listExpenseBatches(handle: BookHandle): ExpenseBatchItem[] {
     .all() as Array<Record<string, unknown>>;
 
   const itemStmt = handle.db.prepare(
-    `SELECT d.invoice_no, d.id FROM expense_batch_items ebi
+    `SELECT d.invoice_no, d.id, COALESCE(d.title_mismatch, 0) AS title_mismatch FROM expense_batch_items ebi
      JOIN documents d ON d.id = ebi.document_id
      WHERE ebi.batch_id = ?`,
   );
 
   return rows.map((r) => {
     const id = String(r.id);
-    const items = itemStmt.all(id) as Array<{ invoice_no: string | null; id: string }>;
+    const items = itemStmt.all(id) as Array<{ invoice_no: string | null; id: string; title_mismatch: bigint }>;
     return {
       id,
       title: String(r.title),
@@ -274,6 +287,7 @@ export function listExpenseBatches(handle: BookHandle): ExpenseBatchItem[] {
       totalTaxYuan: formatCentsToYuan(r.total_tax_cents as bigint),
       totalIncTaxYuan: formatCentsToYuan(r.total_inc_tax_cents as bigint),
       itemCount: items.length,
+      titleMismatchCount: items.filter((i) => i.title_mismatch === 1n).length,
       invoiceNos: items.map((i) => i.invoice_no ?? i.id),
       note: (r.note as string | null) ?? null,
       erpEntryId: (r.erp_entry_id as string | null) ?? null,
@@ -348,8 +362,8 @@ export function createExpenseBatchDraft(
       if (d.status === 'exception') {
         throw new Error(`发票 ${d.invoice_no ?? d.id} 处于异常队列，禁止加入费用包`);
       }
-      if (d.doc_type === 'einvoice_out') {
-        throw new Error(`销项发票 ${d.invoice_no ?? d.id} 不能作为报销费用票加入费用包`);
+      if (d.doc_type !== 'einvoice_in' && d.doc_type !== 'expense_receipt') {
+        throw new Error(`票据类型 ${d.doc_type}（${d.invoice_no ?? d.id}）不允许作为报销费用加入费用包（仅允许进项票与费用票，禁含销项票与红字票）`);
       }
       const dup = handle.db
         .prepare(`SELECT batch_id FROM expense_batch_items WHERE document_id = ?`)
@@ -472,11 +486,37 @@ export function reimburseExpenseBatchHuman(
   if (batch.status !== 'draft') throw new Error(`expense batch ${batch.id} is already ${batch.status}`);
   if (batch.total_inc_tax_cents <= 0n) throw new Error('expense batch total must be positive');
 
+  // Pre-validate period exists, is open, and entryDate falls inside [start_date, end_date]
+  // BEFORE creating draft or mutating batch status — turns opaque FK error into clear Chinese message!
+  const periodRow = handle.db
+    .prepare(`SELECT period, start_date, end_date, closed FROM accounting_periods WHERE period = ?`)
+    .get(params.period) as
+    | { period: string; start_date: string; end_date: string; closed: bigint }
+    | undefined;
+  if (!periodRow) {
+    throw new Error(
+      `当前账套尚未创建季度期间「${params.period}」，请先点击顶栏「公司档案」或执行 opcbot ensure-period 补建后再确认支出`,
+    );
+  }
+  if (periodRow.closed === 1n) {
+    throw new Error(`季度期间「${params.period}」已封存，不能再记入新支出，请改用未封存期间`);
+  }
+  if (params.entryDate < periodRow.start_date || params.entryDate > periodRow.end_date) {
+    throw new Error(
+      `日期 ${params.entryDate} 不在所选期间「${params.period}」（${periodRow.start_date} 至 ${periodRow.end_date}）内，请选择对应季度或调整日期`,
+    );
+  }
+
+  const batchMeta = handle.db
+    .prepare(`SELECT expense_category FROM expense_batches WHERE id = ?`)
+    .get(batch.id) as { expense_category: string | null } | undefined;
+  const catLabel = batchMeta?.expense_category ? `[${batchMeta.expense_category}] ` : '';
+
   // Create ERP draft entry (outside nested txn to reuse createDraftEntry cleanly)
   const draft = createDraftEntry(handle, {
     period: params.period,
     entryDate: params.entryDate,
-    description: `费用包报销出账：${batch.title}（${batch.id}）`,
+    description: `费用包报销出账：${catLabel}${batch.title}（${batch.id}）`,
     sourceType: 'expense_batch',
     sourceId: batch.id,
     sourceEvent: 'reimbursed',
@@ -487,7 +527,7 @@ export function reimburseExpenseBatchHuman(
         accountCode: '6602',
         partyId: batch.party_id,
         amountCents: batch.total_inc_tax_cents,
-        memo: `报销费用：${batch.title}`,
+        memo: `报销费用 ${catLabel}${batch.title}`,
       },
       {
         accountCode: creditCode,
