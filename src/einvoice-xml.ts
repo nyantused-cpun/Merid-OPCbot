@@ -812,6 +812,25 @@ function reconcileDirectionAndTitle(
     : { docType, mismatch: false, reason: null, profileMissing: false };
 }
 
+function translateXmlErrorToZh(raw: string): string {
+  const s = raw.trim();
+  if (/unterminated opening tag|unclosed XML tag|mismatched closing tag|unterminated closing tag/i.test(s)) {
+    return 'XML 标签未闭合或结构不匹配，文件可能已损坏';
+  }
+  if (/DOCTYPE|ENTITY|SYSTEM\/PUBLIC|forbidden|conditional sections|processing instruction/i.test(s)) {
+    return '检测到不安全的 XML 声明或外部引用，已按安全策略拦截';
+  }
+  if (/empty/i.test(s)) return 'XML 文件内容为空';
+  if (/exceeds max size/i.test(s)) return 'XML 文件超过大小限制（最大 512KB）';
+  if (/unsupported XML root element/i.test(s)) return '不是受支持的数电票 XML 格式（根节点不匹配）';
+  if (/unsupported e-invoice XML SpecVersion/i.test(s)) return '数电票 XML 版本暂不支持，请确认文件来源';
+  if (/totals mismatch|reconcile/i.test(s)) return '票面明细金额与合计金额对不上，请核对原件';
+  if (/invalid .*InvoiceNo/i.test(s)) return '发票号码缺失或格式异常';
+  if (/invalid .*IssueDate/i.test(s)) return '开票日期缺失或格式异常';
+  if (/missing /i.test(s)) return '缺少必要发票字段，请确认是否为完整数电票 XML';
+  return /[\u4e00-\u9fa5]/.test(s) ? s : `XML 格式或内容异常：${s}`;
+}
+
 /**
  * Ingests an e-invoice XML strictly by controlled `importId` (NEVER accepts arbitrary file_path!).
  * On malformed / unsupported / conflicting duplicate invoice, places record in manual exception queue.
@@ -867,7 +886,8 @@ export function ingestEInvoiceByImportId(
   try {
     parsed = parseWhitelistedEInvoiceXml(rawBuf.toString('utf8'));
   } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
+    const rawReason = err instanceof Error ? err.message : String(err);
+    const reason = translateXmlErrorToZh(rawReason);
     const docId = `doc_exc_${randomUUID().slice(0, 10)}`;
     const now = new Date().toISOString();
     const artifactRel = path.posix.join('artifacts', `${docId}_raw.xml`);

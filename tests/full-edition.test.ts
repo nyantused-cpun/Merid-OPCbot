@@ -1,7 +1,7 @@
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import http from 'node:http';
-import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { openBook } from '../src/db.js';
@@ -888,6 +888,100 @@ describe('SYZ-541 Full Edition: CRM, Contracts, Expense Pool, Archive, Security 
           }),
         /不在会计期/,
       );
+    } finally {
+      book.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('P2-1/P2-2/P3 regressions: single-txn atomic rollback, legacy reimbursed draft void unbind, Chinese XML error & file cleanup', () => {
+    const { dir, book } = makeTempBook();
+    try {
+      seedDefaultAccounts(book);
+      ensureAccountingPeriod(book, '2026-Q1', '2026-01-01', '2026-03-31');
+      upsertCompanyProfile(book, {
+        legalName: '示例一人科技有限公司（合成演示主体）',
+        taxId: '91000000DEMO0001X1',
+        taxpayerType: 'small_scale',
+        filingCycle: 'quarterly',
+      });
+      const confirm = issueHumanConfirmation({ actorId: 'owner', authContext: 'human_test_harness', expectedDraftVersion: 1n });
+
+      // P2-1: Simulate failure strictly between batch update and journal posting -> ENTIRE transaction MUST roll back!
+      const cloud = ingestXmlUpload(book, {
+        originalFilename: 'cloud.xml',
+        xmlBuffer: readFileSync(path.join(FIXTURES_DIR, 'synthetic-einvoice-expense-cloud.xml')),
+        sourceChannel: 'manual_upload',
+      });
+      const atomicBatch = createExpenseBatchDraft(book, { title: '原子回滚测试', documentIds: [cloud.documentId] });
+      book.db.exec(`
+        CREATE TRIGGER test_fail_post BEFORE UPDATE OF status ON journal_entries
+        WHEN NEW.status = 'posted'
+        BEGIN
+          SELECT RAISE(ABORT, 'simulated_post_failure');
+        END;
+      `);
+      assert.throws(
+        () => reimburseAndPostExpenseBatchHuman(book, { batchId: atomicBatch.batchId, period: '2026-Q1', entryDate: '2026-02-14' }, confirm),
+        /simulated_post_failure/,
+      );
+      const batchAfterFail = book.db
+        .prepare(`SELECT status, erp_entry_id FROM expense_batches WHERE id = ?`)
+        .get(atomicBatch.batchId) as { status: string; erp_entry_id: string | null };
+      assert.equal(batchAfterFail.status, 'draft');
+      assert.equal(batchAfterFail.erp_entry_id, null);
+      const docAfterFail = book.db
+        .prepare(`SELECT status FROM documents WHERE id = ?`)
+        .get(cloud.documentId) as { status: string };
+      assert.equal(docAfterFail.status, 'ingested');
+      const jeCntAfterFail = Number(
+        (book.db.prepare(`SELECT COUNT(*) AS c FROM journal_entries`).get() as { c: bigint }).c,
+      );
+      assert.equal(jeCntAfterFail, 0);
+      book.db.exec(`DROP TRIGGER test_fail_post;`);
+
+      // P2-2: Real legacy two-step path creates status='reimbursed' batch linked to unposted draft -> voidDraftEntryHuman unbinds cleanly!
+      const twoStep = reimburseExpenseBatchHuman(
+        book,
+        { batchId: atomicBatch.batchId, period: '2026-Q1', entryDate: '2026-02-14' },
+        confirm,
+      );
+      const batchTwoStep = book.db
+        .prepare(`SELECT status, erp_entry_id FROM expense_batches WHERE id = ?`)
+        .get(atomicBatch.batchId) as { status: string; erp_entry_id: string | null };
+      assert.equal(batchTwoStep.status, 'reimbursed');
+      assert.equal(batchTwoStep.erp_entry_id, twoStep.erpEntryId);
+
+      const voided = voidDraftEntryHuman(book, { entryId: twoStep.erpEntryId, reason: '作废旧二步报销草稿' }, confirm);
+      assert.equal(voided.voided, true);
+      const batchAfterVoid = book.db
+        .prepare(`SELECT erp_entry_id FROM expense_batches WHERE id = ?`)
+        .get(atomicBatch.batchId) as { erp_entry_id: string | null };
+      assert.equal(batchAfterVoid.erp_entry_id, null);
+
+      // P3: Bad XML stores plain Chinese reason AND removeExceptionDocumentHuman cleans up orphaned files on disk!
+      const badRes = ingestXmlUpload(book, {
+        originalFilename: 'broken.xml',
+        xmlBuffer: Buffer.from('<bad><unclosed', 'utf8'),
+        sourceChannel: 'manual_upload',
+      });
+      assert.equal(badRes.status, 'exception');
+      assert.match(badRes.exceptionReason ?? '', /XML 标签未闭合/);
+      const art = book.db
+        .prepare(`SELECT stored_rel_path FROM document_artifacts WHERE document_id = ?`)
+        .get(badRes.documentId) as { stored_rel_path: string };
+      const artAbs = path.join(dir, art.stored_rel_path);
+      assert.equal(existsSync(artAbs), true);
+      const imp = book.db
+        .prepare(`SELECT stored_rel_path FROM controlled_imports WHERE id = ?`)
+        .get(badRes.importId) as { stored_rel_path: string };
+      const impAbs = path.join(dir, imp.stored_rel_path);
+      assert.equal(existsSync(impAbs), true);
+
+      const rmOut = removeExceptionDocumentHuman(book, badRes.documentId, confirm);
+      assert.ok(rmOut.removedFiles >= 2);
+      assert.equal(existsSync(artAbs), false);
+      assert.equal(existsSync(impAbs), false);
     } finally {
       book.close();
       rmSync(dir, { recursive: true, force: true });

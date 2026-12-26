@@ -12,12 +12,13 @@
  */
 
 import { randomUUID } from 'node:crypto';
+import { existsSync, unlinkSync } from 'node:fs';
 import type { BookHandle } from './db.js';
-import { withWriteTransaction } from './db.js';
+import { resolveSafeSubpath, withWriteTransaction } from './db.js';
 import { formatCentsToYuan } from './money.js';
 import {
   assertHumanConfirmation,
-  createDraftEntry,
+  createDraftEntryInTransaction,
   type HumanConfirmationToken,
   writeAuditLog,
 } from './ledger.js';
@@ -465,109 +466,135 @@ export function createExpenseBatchDraft(
   });
 }
 
-/**
- * HUMAN-ONLY confirmation: marks a draft expense batch as `reimbursed`
- * and pushes an ERP DRAFT journal entry (`借 6602 管理费用 / 贷 1002 银行存款`)
- * which still awaits explicit human posting in the ERP tab.
- */
-export function reimburseExpenseBatchHuman(
+function reimburseExpenseBatchCore(
   handle: BookHandle,
   params: {
     batchId: string;
     period: string;
     entryDate: string;
     creditAccountCode?: '1002' | '2202';
+    acknowledgeTitleMismatch?: boolean;
   },
   confirmation: HumanConfirmationToken,
-): { batchId: string; erpEntryId: string; erpDraftVersion: string } {
+  options: { postImmediately: boolean },
+): { batchId: string; erpEntryId: string; erpDraftVersion: string; postedAt: string; postedBy: string } {
   assertHumanConfirmation(confirmation);
   const now = new Date().toISOString();
   const creditCode = params.creditAccountCode ?? '1002';
 
-  const batch = handle.db
-    .prepare(
-      `SELECT id, title, party_id, contract_id, status, total_ex_tax_cents, total_tax_cents, total_inc_tax_cents
-       FROM expense_batches WHERE id = ?`,
-    )
-    .get(params.batchId) as
-    | {
-        id: string;
-        title: string;
-        party_id: string | null;
-        contract_id: string | null;
-        status: string;
-        total_ex_tax_cents: bigint;
-        total_tax_cents: bigint;
-        total_inc_tax_cents: bigint;
-      }
-    | undefined;
+  // Single BEGIN IMMEDIATE transaction guarantees atomic reimburse + journal draft (+ optional post) + audit!
+  return withWriteTransaction(handle.db, () => {
+    const batch = handle.db
+      .prepare(
+        `SELECT id, title, party_id, contract_id, status, expense_category,
+                total_ex_tax_cents, total_tax_cents, total_inc_tax_cents
+         FROM expense_batches WHERE id = ?`,
+      )
+      .get(params.batchId) as
+      | {
+          id: string;
+          title: string;
+          party_id: string | null;
+          contract_id: string | null;
+          status: string;
+          expense_category: string | null;
+          total_ex_tax_cents: bigint;
+          total_tax_cents: bigint;
+          total_inc_tax_cents: bigint;
+        }
+      | undefined;
 
-  if (!batch) throw new Error(`expense batch not found: ${params.batchId}`);
-  if (batch.status !== 'draft') throw new Error(`expense batch ${batch.id} is already ${batch.status}`);
-  if (batch.total_inc_tax_cents <= 0n) throw new Error('expense batch total must be positive');
+    if (!batch) throw new Error(`未找到费用包：${params.batchId}`);
+    if (batch.status !== 'draft') throw new Error(`费用包 ${batch.id} 当前状态为 ${batch.status}，不能重复报销`);
+    if (batch.total_inc_tax_cents <= 0n) throw new Error('费用包合计金额必须大于 0');
 
-  // Pre-validate period exists, is open, and entryDate falls inside [start_date, end_date]
-  // BEFORE creating draft or mutating batch status — turns opaque FK error into clear Chinese message!
-  const periodRow = handle.db
-    .prepare(`SELECT period, start_date, end_date, closed FROM accounting_periods WHERE period = ?`)
-    .get(params.period) as
-    | { period: string; start_date: string; end_date: string; closed: bigint }
-    | undefined;
-  if (!periodRow) {
-    throw new Error(
-      `当前账套尚未创建季度期间「${params.period}」，请先点击顶栏「公司档案」或执行 opcbot ensure-period 补建后再确认支出`,
+    const excHit = handle.db
+      .prepare(
+        `SELECT d.id, d.invoice_no FROM expense_batch_items ebi
+         JOIN documents d ON d.id = ebi.document_id
+         WHERE ebi.batch_id = ?
+           AND (d.status = 'exception'
+                OR (d.exception_reason IS NOT NULL AND trim(d.exception_reason) != '')
+                OR d.dedup_namespace IN ('parse_exception', 'conflict_exception'))`,
+      )
+      .get(batch.id) as { id: string; invoice_no: string | null } | undefined;
+    if (excHit) {
+      throw new Error(`异常票据 ${excHit.invoice_no ?? excHit.id} 物理禁止报销入账`);
+    }
+
+    const mismatchCnt = Number(
+      (
+        handle.db
+          .prepare(
+            `SELECT COUNT(*) AS cnt FROM expense_batch_items ebi
+             JOIN documents d ON d.id = ebi.document_id
+             WHERE ebi.batch_id = ? AND COALESCE(d.title_mismatch, 0) = 1`,
+          )
+          .get(batch.id) as { cnt: bigint }
+      ).cnt,
     );
-  }
-  if (periodRow.closed === 1n) {
-    throw new Error(`季度期间「${params.period}」已封存，不能再记入新支出，请改用未封存期间`);
-  }
-  if (params.entryDate < periodRow.start_date || params.entryDate > periodRow.end_date) {
-    throw new Error(
-      `日期 ${params.entryDate} 不在所选期间「${params.period}」（${periodRow.start_date} 至 ${periodRow.end_date}）内，请选择对应季度或调整日期`,
-    );
-  }
+    if (options.postImmediately && mismatchCnt > 0 && !params.acknowledgeTitleMismatch) {
+      throw new Error(`该费用包包含 ${mismatchCnt} 张购买方抬头不符发票，须勾选「我知悉购买方抬头与本公司不符，仍确认入账」后才能提交`);
+    }
 
-  const batchMeta = handle.db
-    .prepare(`SELECT expense_category FROM expense_batches WHERE id = ?`)
-    .get(batch.id) as { expense_category: string | null } | undefined;
-  const catLabel = batchMeta?.expense_category ? `[${batchMeta.expense_category}] ` : '';
+    // Pre-validate period exists, is open, and entryDate falls inside [start_date, end_date]
+    const periodRow = handle.db
+      .prepare(`SELECT period, start_date, end_date, closed FROM accounting_periods WHERE period = ?`)
+      .get(params.period) as
+      | { period: string; start_date: string; end_date: string; closed: bigint }
+      | undefined;
+    if (!periodRow) {
+      throw new Error(
+        `当前账套尚未创建季度期间「${params.period}」，请先点击顶栏「设置」或执行 opcbot ensure-period 补建后再确认支出`,
+      );
+    }
+    if (periodRow.closed === 1n) {
+      throw new Error(`季度期间「${params.period}」已封存，不能再记入新支出，请改用未封存期间`);
+    }
+    if (params.entryDate < periodRow.start_date || params.entryDate > periodRow.end_date) {
+      throw new Error(
+        `日期 ${params.entryDate} 不在所选期间「${params.period}」（${periodRow.start_date} 至 ${periodRow.end_date}）内，请选择对应季度或调整日期`,
+      );
+    }
 
-  // Create ERP draft entry (outside nested txn to reuse createDraftEntry cleanly)
-  const draft = createDraftEntry(handle, {
-    period: params.period,
-    entryDate: params.entryDate,
-    description: `费用包报销出账：${catLabel}${batch.title}（${batch.id}）`,
-    sourceType: 'expense_batch',
-    sourceId: batch.id,
-    sourceEvent: 'reimbursed',
-    partyId: batch.party_id,
-    contractId: batch.contract_id,
-    lines: [
-      {
-        accountCode: '6602',
-        partyId: batch.party_id,
-        amountCents: batch.total_inc_tax_cents,
-        memo: `报销费用 ${catLabel}${batch.title}`,
-      },
-      {
-        accountCode: creditCode,
-        partyId: batch.party_id,
-        amountCents: -batch.total_inc_tax_cents,
-        memo: creditCode === '1002' ? '银行存款付款报销' : '应付报销款',
-      },
-    ],
-    actorKind: 'human',
-    actorId: confirmation.actorId,
-  });
+    const catLabel = batch.expense_category ? `[${batch.expense_category}] ` : '';
+    const draft = createDraftEntryInTransaction(handle, {
+      period: params.period,
+      entryDate: params.entryDate,
+      description: `费用包报销出账：${catLabel}${batch.title}（${batch.id}）`,
+      sourceType: 'expense_batch',
+      sourceId: batch.id,
+      sourceEvent: 'reimbursed',
+      partyId: batch.party_id,
+      contractId: batch.contract_id,
+      lines: [
+        {
+          accountCode: '6602',
+          partyId: batch.party_id,
+          amountCents: batch.total_inc_tax_cents,
+          memo: `报销费用 ${catLabel}${batch.title}`,
+        },
+        {
+          accountCode: creditCode,
+          partyId: batch.party_id,
+          amountCents: -batch.total_inc_tax_cents,
+          memo: creditCode === '1002' ? '银行存款付款报销' : '应付报销款',
+        },
+      ],
+      actorKind: 'human',
+      actorId: confirmation.actorId,
+    });
 
-  withWriteTransaction(handle.db, () => {
-    handle.db
+    const updBatch = handle.db
       .prepare(
         `UPDATE expense_batches
          SET status = 'reimbursed', reimbursed_at = ?, reimbursed_by = ?, erp_entry_id = ?
          WHERE id = ? AND status = 'draft'`,
       )
       .run(now, confirmation.actorId, draft.entryId, batch.id);
+    if (Number(updBatch.changes) !== 1) {
+      throw new Error(`费用包状态更新冲突（${batch.id}），已整体回滚`);
+    }
 
     handle.db
       .prepare(
@@ -588,21 +615,79 @@ export function reimburseExpenseBatchHuman(
         erpEntryId: draft.entryId,
         period: params.period,
         totalIncTaxYuan: formatCentsToYuan(batch.total_inc_tax_cents),
+        oneClickReimbursePost: options.postImmediately,
         authContext: confirmation.authContext,
       },
     });
-  });
 
+    if (options.postImmediately) {
+      const postRes = handle.db
+        .prepare(
+          `UPDATE journal_entries
+           SET status = 'posted',
+               posted_at = ?,
+               posted_by = ?,
+               posted_auth_context = ?,
+               posted_draft_version = ?
+           WHERE id = ? AND status = 'draft'`,
+        )
+        .run(now, confirmation.actorId, confirmation.authContext, draft.draftVersion, draft.entryId);
+      if (Number(postRes.changes) !== 1) {
+        throw new Error(`凭证直接过账失败（${draft.entryId}），已整体回滚`);
+      }
+
+      writeAuditLog(handle, {
+        eventType: 'journal_entry_posted',
+        actorKind: 'human',
+        actorId: confirmation.actorId,
+        targetType: 'journal_entry',
+        targetId: draft.entryId,
+        detail: {
+          period: params.period,
+          sourceBatchId: batch.id,
+          oneClickReimbursePost: true,
+          acknowledgedTitleMismatch: mismatchCnt > 0,
+          authContext: confirmation.authContext,
+        },
+      });
+    }
+
+    return {
+      batchId: batch.id,
+      erpEntryId: draft.entryId,
+      erpDraftVersion: draft.draftVersion.toString(),
+      postedAt: now,
+      postedBy: confirmation.actorId,
+    };
+  });
+}
+
+/**
+ * HUMAN-ONLY confirmation: marks a draft expense batch as `reimbursed`
+ * and pushes an ERP DRAFT journal entry (`借 6602 管理费用 / 贷 1002 银行存款`)
+ * which still awaits explicit human posting in the ERP tab.
+ */
+export function reimburseExpenseBatchHuman(
+  handle: BookHandle,
+  params: {
+    batchId: string;
+    period: string;
+    entryDate: string;
+    creditAccountCode?: '1002' | '2202';
+  },
+  confirmation: HumanConfirmationToken,
+): { batchId: string; erpEntryId: string; erpDraftVersion: string } {
+  const out = reimburseExpenseBatchCore(handle, params, confirmation, { postImmediately: false });
   return {
-    batchId: batch.id,
-    erpEntryId: draft.entryId,
-    erpDraftVersion: draft.draftVersion.toString(),
+    batchId: out.batchId,
+    erpEntryId: out.erpEntryId,
+    erpDraftVersion: out.erpDraftVersion,
   };
 }
 
 /**
  * OPC 1-CLICK SIMPLIFICATION: Human-only confirm reimbursed AND immediately post ERP entry
- * in one click — eliminates the two-step double confirmation and orphan-draft FK deadlocks!
+ * atomically in a SINGLE `BEGIN IMMEDIATE` transaction — zero partial-state risk!
  */
 export function reimburseAndPostExpenseBatchHuman(
   handle: BookHandle,
@@ -615,87 +700,33 @@ export function reimburseAndPostExpenseBatchHuman(
   },
   confirmation: HumanConfirmationToken,
 ): { batchId: string; erpEntryId: string; postedAt: string; postedBy: string } {
-  assertHumanConfirmation(confirmation);
-  const excHit = handle.db
-    .prepare(
-      `SELECT d.id, d.invoice_no FROM expense_batch_items ebi
-       JOIN documents d ON d.id = ebi.document_id
-       WHERE ebi.batch_id = ?
-         AND (d.status = 'exception' OR (d.exception_reason IS NOT NULL AND trim(d.exception_reason) != ''))`,
-    )
-    .get(params.batchId) as { id: string; invoice_no: string | null } | undefined;
-  if (excHit) {
-    throw new Error(`异常票据 ${excHit.invoice_no ?? excHit.id} 物理禁止报销入账`);
-  }
-
-  const mismatchCnt = Number(
-    (
-      handle.db
-        .prepare(
-          `SELECT COUNT(*) AS cnt FROM expense_batch_items ebi
-           JOIN documents d ON d.id = ebi.document_id
-           WHERE ebi.batch_id = ? AND COALESCE(d.title_mismatch, 0) = 1`,
-        )
-        .get(params.batchId) as { cnt: bigint }
-    ).cnt,
-  );
-  if (mismatchCnt > 0 && !params.acknowledgeTitleMismatch) {
-    throw new Error(`该费用包包含 ${mismatchCnt} 张购买方抬头不符发票，须勾选「我知悉购买方抬头与本公司不符，仍确认入账」后才能提交`);
-  }
-
-  const reimb = reimburseExpenseBatchHuman(handle, params, confirmation);
-  const postedAt = new Date().toISOString();
-
-  withWriteTransaction(handle.db, () => {
-    handle.db
-      .prepare(
-        `UPDATE journal_entries
-         SET status = 'posted',
-             posted_at = ?,
-             posted_by = ?,
-             posted_auth_context = ?,
-             posted_draft_version = ?
-         WHERE id = ? AND status = 'draft'`,
-      )
-      .run(postedAt, confirmation.actorId, confirmation.authContext, BigInt(reimb.erpDraftVersion), reimb.erpEntryId);
-
-    writeAuditLog(handle, {
-      eventType: 'journal_entry_posted',
-      actorKind: 'human',
-      actorId: confirmation.actorId,
-      targetType: 'journal_entry',
-      targetId: reimb.erpEntryId,
-      detail: {
-        period: params.period,
-        sourceBatchId: reimb.batchId,
-        oneClickReimbursePost: true,
-        acknowledgedTitleMismatch: mismatchCnt > 0,
-        authContext: confirmation.authContext,
-      },
-    });
-  });
-
+  const out = reimburseExpenseBatchCore(handle, params, confirmation, { postImmediately: true });
   return {
-    batchId: reimb.batchId,
-    erpEntryId: reimb.erpEntryId,
-    postedAt,
-    postedBy: confirmation.actorId,
+    batchId: out.batchId,
+    erpEntryId: out.erpEntryId,
+    postedAt: out.postedAt,
+    postedBy: out.postedBy,
   };
 }
 
 /**
  * Human-only removal of an isolated exception/malformed invoice placeholder (never touches matched/valid invoices).
+ * Also cleans up orphaned damaged XML artifact/staging files from the data directory.
  */
 export function removeExceptionDocumentHuman(
   handle: BookHandle,
   documentId: string,
   confirmation: HumanConfirmationToken,
-): void {
+): { removedFiles: number } {
   assertHumanConfirmation(confirmation);
+  const filesToDelete: string[] = [];
+
   withWriteTransaction(handle.db, () => {
     const d = handle.db
-      .prepare(`SELECT id, status, dedup_namespace, invoice_no FROM documents WHERE id = ?`)
-      .get(documentId) as { id: string; status: string; dedup_namespace: string; invoice_no: string | null } | undefined;
+      .prepare(`SELECT id, status, dedup_namespace, dedup_key, invoice_no FROM documents WHERE id = ?`)
+      .get(documentId) as
+      | { id: string; status: string; dedup_namespace: string; dedup_key: string; invoice_no: string | null }
+      | undefined;
     if (!d) throw new Error('未找到该异常记录');
     if (d.status !== 'exception' && d.dedup_namespace !== 'parse_exception' && d.dedup_namespace !== 'conflict_exception') {
       throw new Error('只能移出处于异常隔离队列的坏票或冲突票据，严禁删除正常票据');
@@ -706,6 +737,46 @@ export function removeExceptionDocumentHuman(
     if (inBatch) {
       throw new Error('该记录已关联费用包，请先在费用包中处理');
     }
+
+    const arts = handle.db
+      .prepare(`SELECT stored_rel_path FROM document_artifacts WHERE document_id = ?`)
+      .all(documentId) as Array<{ stored_rel_path: string }>;
+    for (const a of arts) {
+      const refCnt = Number(
+        (
+          handle.db
+            .prepare(`SELECT COUNT(*) AS c FROM document_artifacts WHERE stored_rel_path = ? AND document_id != ?`)
+            .get(a.stored_rel_path, documentId) as { c: bigint }
+        ).c,
+      );
+      if (refCnt === 0) filesToDelete.push(a.stored_rel_path);
+    }
+
+    // Also remove orphaned controlled_imports staging file if dedicated to this exception record
+    const colonIdx = d.dedup_key.indexOf(':');
+    if (
+      (d.dedup_namespace === 'parse_exception' || d.dedup_namespace === 'conflict_exception') &&
+      colonIdx > 0
+    ) {
+      const impId = d.dedup_key.slice(0, colonIdx);
+      const impRow = handle.db
+        .prepare(`SELECT id, stored_rel_path, sha256 FROM controlled_imports WHERE id = ? AND status = 'exception'`)
+        .get(impId) as { id: string; stored_rel_path: string; sha256: string } | undefined;
+      if (impRow) {
+        const otherShaCnt = Number(
+          (
+            handle.db
+              .prepare(`SELECT COUNT(*) AS c FROM document_artifacts WHERE sha256 = ? AND document_id != ?`)
+              .get(impRow.sha256, documentId) as { c: bigint }
+          ).c,
+        );
+        if (otherShaCnt === 0) {
+          filesToDelete.push(impRow.stored_rel_path);
+          handle.db.prepare(`DELETE FROM controlled_imports WHERE id = ? AND status = 'exception'`).run(impRow.id);
+        }
+      }
+    }
+
     handle.db.prepare(`DELETE FROM document_lines WHERE document_id = ?`).run(documentId);
     handle.db.prepare(`DELETE FROM document_artifacts WHERE document_id = ?`).run(documentId);
     handle.db.prepare(`DELETE FROM documents WHERE id = ?`).run(documentId);
@@ -715,9 +786,23 @@ export function removeExceptionDocumentHuman(
       actorId: confirmation.actorId,
       targetType: 'document',
       targetId: documentId,
-      detail: { invoiceNo: d.invoice_no, namespace: d.dedup_namespace },
+      detail: { invoiceNo: d.invoice_no, namespace: d.dedup_namespace, cleanedFileCount: filesToDelete.length },
     });
   });
+
+  let removedFiles = 0;
+  for (const rel of new Set(filesToDelete)) {
+    try {
+      const full = resolveSafeSubpath(handle.dataDir, rel);
+      if (existsSync(full)) {
+        unlinkSync(full);
+        removedFiles += 1;
+      }
+    } catch {
+      // Non-fatal: DB cleanup already succeeded safely
+    }
+  }
+  return { removedFiles };
 }
 
 /**
