@@ -38,14 +38,23 @@ describe('Offline 3-minute demo closed loop & SQLite backup/restore drill', () =
       assert.equal(res.coverageAfterPosting.missingEntries.length, 0);
       assert.equal(res.coverageAfterPosting.informationalHints.length, 1);
 
-      // Handover CSV pack written locally with zero outbound
-      assert.equal(res.handoverCsvCount, 3);
+      // Handover CSV pack (6 Excel-compatible CSVs + Markdown summary) written locally with zero outbound
+      assert.equal(res.handoverCsvCount, 6);
+      assert.equal(existsSync(res.markdownPath), true);
       const manifest = JSON.parse(readFileSync(path.join(res.handoverDir, 'handover_manifest.json'), 'utf8')) as {
         outboundSent: boolean;
         originals: unknown[];
       };
       assert.equal(manifest.outboundSent, false);
-      assert.equal(manifest.originals.length, 1);
+      assert.equal(manifest.originals.length, 2); // output invoice + cloud expense invoice
+
+      // Single-customer net profit: ¥50,000.00 revenue - ¥3,000.00 cloud expense = ¥47,000.00
+      assert.equal(res.customerProfit.recognizedRevenueExTaxYuan, '50000.00');
+      assert.equal(res.customerProfit.reimbursedExpenseExTaxYuan, '3000.00');
+      assert.equal(res.customerProfit.netProfitExTaxYuan, '47000.00');
+
+      // Single-set-ready monthly archive bundle passes all four properties
+      assert.equal(res.archiveFourPropertiesOk, true);
 
       // SQLite online backup + originals restore verified
       assert.equal(res.backupIntegrityCheck, 'ok');

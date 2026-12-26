@@ -276,6 +276,10 @@ export function ipCheckContractBackgroundIp(
 
   const now = new Date().toISOString();
   withWriteTransaction(handle.db, () => {
+    handle.db
+      .prepare(`UPDATE contracts SET ip_review_status = ? WHERE id = ?`)
+      .run(status, params.contractId);
+
     const ins = handle.db.prepare(
       `INSERT INTO review_findings (
          id, book_id, contract_id, agent_domain, category, severity,

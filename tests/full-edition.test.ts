@@ -1,0 +1,460 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { openBook } from '../src/db.js';
+import {
+  createDraftEntry,
+  ensureAccountingPeriod,
+  issueHumanConfirmation,
+  postDraftEntryHuman,
+  seedDefaultAccounts,
+  upsertCompanyProfile,
+  voidDraftEntryHuman,
+} from '../src/ledger.js';
+import {
+  createCustomer,
+  DuplicatePartyError,
+  getCustomerDetail,
+  getCustomerProfitSummary,
+  resolveTimelineConflict,
+  updateCustomerField,
+} from '../src/crm.js';
+import { createContractWithMilestones, getContractDetail } from '../src/contracts.js';
+import {
+  createExpenseBatchDraft,
+  ingestXmlUpload,
+  listInvoices,
+  recordManualPaperExpenseInvoice,
+  reimburseExpenseBatchHuman,
+} from '../src/expense.js';
+import { parseWhitelistedEInvoiceXml } from '../src/einvoice-xml.js';
+import { scanLocalMailFolder } from '../src/mail-intake.js';
+import { ARCHIVE_COMPLIANCE_NOTICE, generateMonthlyArchive } from '../src/archive.js';
+import { buildExcelCompatibleCsv, buildMarkdownSummary } from '../src/export.js';
+import { ipCheckContractBackgroundIp, legalReviewContract } from '../src/agents.js';
+import {
+  getToolsForModules,
+  handleMcpToolCall,
+  MCP_TOOLS,
+  parseModulesFlag,
+} from '../src/mcp-stdio.js';
+import { startUiServer } from '../src/ui-server.js';
+import { parseYuanToCents } from '../src/money.js';
+
+const FIXTURES_DIR = path.resolve(import.meta.dirname, '..', '..', 'fixtures');
+
+function makeTempBook() {
+  const dir = mkdtempSync(path.join(os.tmpdir(), 'opcbot-full-test-'));
+  const book = openBook(dir);
+  seedDefaultAccounts(book);
+  ensureAccountingPeriod(book, '2026-Q1', '2026-01-01', '2026-03-31');
+  upsertCompanyProfile(book, {
+    legalName: '示例一人科技有限公司（合成演示主体）',
+    taxId: '91000000DEMO0001X1',
+    taxpayerType: 'small_scale',
+    filingCycle: 'quarterly',
+  });
+  return { dir, book };
+}
+
+describe('SYZ-541 Full Edition: CRM, Contracts, Expense Pool, Archive, Security & Modular MCP', () => {
+  it('CRM enforces name/alias/taxId dedup and blocks AI from silently overwriting human-locked fields', () => {
+    const { dir, book } = makeTempBook();
+    try {
+      const p1 = createCustomer(book, {
+        name: '星河科技有限公司',
+        aliases: ['星河科技', 'Xinghe'],
+        taxId: '91310000TEST0001X1',
+        invoiceTitle: '星河科技有限公司',
+        stage: 'won',
+        source: 'human',
+      });
+
+      // Duplicate name (ignoring suffix), alias, and taxId must all be blocked
+      assert.throws(() => createCustomer(book, { name: '星河科技有限责任公司' }), DuplicatePartyError);
+      assert.throws(() => createCustomer(book, { name: 'Xinghe' }), DuplicatePartyError);
+      assert.throws(() => createCustomer(book, { name: '不同名称', taxId: '91310000TEST0001X1' }), DuplicatePartyError);
+
+      // AI writes a conflicting invoice_title -> blocked & recorded as conflict
+      const res = updateCustomerField(book, {
+        partyId: p1,
+        fieldName: 'invoice_title',
+        value: 'AI 猜测抬头',
+        source: 'ai',
+        reason: '会议纪要推断',
+      });
+      assert.equal(res.relation, 'conflict');
+      assert.equal(res.applied, false);
+      assert.equal(res.currentValue, '星河科技有限公司');
+
+      const detail = getCustomerDetail(book, p1);
+      assert.equal(detail.customer.invoiceTitle, '星河科技有限公司');
+      assert.equal(detail.customer.openConflictCount, 1);
+
+      // Human resolves conflict keeping current value
+      resolveTimelineConflict(book, { timelineId: res.timelineId, decision: 'keep_current' });
+      assert.equal(getCustomerDetail(book, p1).customer.openConflictCount, 0);
+      assert.equal(getCustomerDetail(book, p1).customer.invoiceTitle, '星河科技有限公司');
+    } finally {
+      book.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('expense pool checks buyer title mismatch, hard-dedups invoices, reimburses to ERP draft, and computes customer net profit', () => {
+    const { dir, book } = makeTempBook();
+    try {
+      const p1 = createCustomer(book, { name: '客户A公司', source: 'human' });
+      const ctr = createContractWithMilestones(book, {
+        partyId: p1,
+        title: '技术顾问合同',
+        contractAmountCents: parseYuanToCents('20000.00'),
+        status: 'signed',
+      });
+      const text = readFileSync(path.join(FIXTURES_DIR, 'synthetic-contract-small-scale.txt'), 'utf8');
+      legalReviewContract(book, { contractId: ctr, contractText: text });
+      ipCheckContractBackgroundIp(book, { contractId: ctr, contractText: text });
+      const ctrDetail = getContractDetail(book, ctr);
+      assert.equal(ctrDetail.contract.legalReviewStatus, 'needs_attention');
+      assert.equal(ctrDetail.contract.ipReviewStatus, 'needs_attention');
+      assert.ok(ctrDetail.findings.some((f) => f.agentDomain === 'legal'));
+      assert.ok(ctrDetail.findings.some((f) => f.agentDomain === 'ip'));
+
+      // Cloud expense invoice (matches company title)
+      const cloudXml = readFileSync(path.join(FIXTURES_DIR, 'synthetic-einvoice-expense-cloud.xml'));
+      const r1 = ingestXmlUpload(book, {
+        originalFilename: 'cloud.xml',
+        xmlBuffer: cloudXml,
+        sourceChannel: 'manual_upload',
+        partyId: p1,
+      });
+      assert.equal(r1.status, 'ingested');
+      assert.equal(r1.titleMismatch, false);
+
+      // Mismatch buyer title invoice -> flagged!
+      const badTitleXml = readFileSync(path.join(FIXTURES_DIR, 'synthetic-einvoice-mismatch-title.xml'));
+      const r2 = ingestXmlUpload(book, {
+        originalFilename: 'hotel.xml',
+        xmlBuffer: badTitleXml,
+        sourceChannel: 'manual_upload',
+      });
+      assert.equal(r2.status, 'ingested');
+      assert.equal(r2.titleMismatch, true);
+      assert.match(r2.titleMismatchReason ?? '', /抬头不符/);
+
+      // Create batch draft with cloud invoice
+      const batch = createExpenseBatchDraft(book, {
+        title: 'A公司云费用',
+        documentIds: [r1.documentId],
+        partyId: p1,
+        contractId: ctr,
+      });
+      // Hard dedup: cannot put same invoice into a second batch!
+      assert.throws(
+        () =>
+          createExpenseBatchDraft(book, {
+            title: '重复报销测试',
+            documentIds: [r1.documentId],
+            partyId: p1,
+          }),
+        /硬防重拦截/,
+      );
+
+      // Post revenue of ¥10,000 (ex-tax) + reimburse expense batch (¥3,000 ex-tax / ¥3,180 inc-tax)
+      const revDraft = createDraftEntry(book, {
+        period: '2026-Q1',
+        entryDate: '2026-02-15',
+        description: '确认顾问收入',
+        sourceType: 'contract',
+        sourceId: ctr,
+        sourceEvent: 'rev_1',
+        partyId: p1,
+        contractId: ctr,
+        lines: [
+          { accountCode: '1122', amountCents: parseYuanToCents('10100.00') },
+          { accountCode: '6001', amountCents: parseYuanToCents('-10000.00') },
+          { accountCode: '2221.01', amountCents: parseYuanToCents('-100.00') },
+        ],
+      });
+      const confirm = issueHumanConfirmation({
+        actorId: 'owner',
+        authContext: 'human_test_harness',
+        expectedDraftVersion: 1n,
+      });
+      postDraftEntryHuman(book, revDraft.entryId, confirm);
+
+      const reimb = reimburseExpenseBatchHuman(
+        book,
+        { batchId: batch.batchId, period: '2026-Q1', entryDate: '2026-02-16' },
+        confirm,
+      );
+      postDraftEntryHuman(book, reimb.erpEntryId, confirm);
+
+      const profit = getCustomerProfitSummary(book, p1);
+      assert.equal(profit.contractTotalYuan, '20000.00');
+      assert.equal(profit.recognizedRevenueExTaxYuan, '10000.00');
+      assert.equal(profit.reimbursedExpenseExTaxYuan, '3000.00');
+      assert.equal(profit.reimbursedExpenseIncTaxYuan, '3180.00');
+      assert.equal(profit.netProfitExTaxYuan, '7000.00');
+    } finally {
+      book.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('parses compatible real China e-invoice XML tags & scans local .eml attachments', () => {
+    const compatXml = `<?xml version="1.0" encoding="UTF-8"?>
+<EInvoiceData>
+  <Header>
+    <BasicInformation>
+      <EIid>26319999000000008888</EIid>
+      <IssueTime>2026-02-21 10:15:00</IssueTime>
+      <GeneralOrSpecialVAT>普通发票</GeneralOrSpecialVAT>
+      <TotalAmWithoutTax>100.00</TotalAmWithoutTax>
+      <TotalTaxAm>6.00</TotalTaxAm>
+      <TotalTax-includedAmount>106.00</TotalTax-includedAmount>
+    </BasicInformation>
+    <SellerInformation>
+      <SellerName>测试数电供应商</SellerName>
+      <SellerIdNum>91000000SUPP0001X1</SellerIdNum>
+    </SellerInformation>
+    <BuyerInformation>
+      <BuyerName>示例一人科技有限公司（合成演示主体）</BuyerName>
+      <BuyerIdNum>91000000DEMO0001X1</BuyerIdNum>
+    </BuyerInformation>
+    <IssuItemInformationList>
+      <IssuItemInformation>
+        <ItemName>*软件服务*云服务</ItemName>
+        <Amount>100.00</Amount>
+        <TaxRate>6%</TaxRate>
+        <ComTaxAm>6.00</ComTaxAm>
+      </IssuItemInformation>
+    </IssuItemInformationList>
+  </Header>
+</EInvoiceData>`;
+    const parsed = parseWhitelistedEInvoiceXml(compatXml);
+    assert.equal(parsed.invoiceNo, '26319999000000008888');
+    assert.equal(parsed.issueDate, '2026-02-21');
+    assert.equal(parsed.totalIncTaxCents, 10600n);
+    assert.equal(parsed.lines[0]?.taxRateBps, 600n);
+
+    // Local .eml maildir attachment scan
+    const { dir, book } = makeTempBook();
+    try {
+      const b64 = Buffer.from(compatXml, 'utf8').toString('base64');
+      const eml = [
+        'From: billing@example.com',
+        'Subject: e-invoice',
+        'Content-Type: multipart/mixed; boundary="BND123"',
+        '',
+        '--BND123',
+        'Content-Type: text/plain; charset="utf-8"',
+        '',
+        '请查收数电票附件',
+        '--BND123',
+        'Content-Type: application/xml; name="inv.xml"',
+        'Content-Disposition: attachment; filename="inv.xml"',
+        'Content-Transfer-Encoding: base64',
+        '',
+        b64,
+        '--BND123--',
+      ].join('\r\n');
+      writeFileSync(path.join(dir, 'mail-inbox', 'sample.eml'), eml, 'utf8');
+      const scan = scanLocalMailFolder(book);
+      assert.equal(scan.extractedXmls, 1);
+      assert.equal(scan.ingested, 1);
+      assert.equal(listInvoices(book).length, 1);
+    } finally {
+      book.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('voidDraftEntryHuman records amount & description in audit log (SYZ-490 P2 fix #1)', () => {
+    const { dir, book } = makeTempBook();
+    try {
+      const draft = createDraftEntry(book, {
+        period: '2026-Q1',
+        entryDate: '2026-02-10',
+        description: 'P2测试草稿摘要内容',
+        sourceType: 'manual',
+        sourceId: 'src_p2',
+        sourceEvent: 'evt_1',
+        lines: [
+          { accountCode: '6602', amountCents: parseYuanToCents('1234.56') },
+          { accountCode: '1002', amountCents: parseYuanToCents('-1234.56') },
+        ],
+      });
+      const confirm = issueHumanConfirmation({
+        actorId: 'owner',
+        authContext: 'human_test_harness',
+        expectedDraftVersion: 1n,
+      });
+      voidDraftEntryHuman(book, { entryId: draft.entryId, reason: '金额核对有误' }, confirm);
+      const log = book.db
+        .prepare(`SELECT detail_json FROM audit_log WHERE event_type = 'journal_draft_voided' AND target_id = ?`)
+        .get(draft.entryId) as { detail_json: string };
+      const detail = JSON.parse(log.detail_json);
+      assert.equal(detail.totalDebitYuan, '1234.56');
+      assert.equal(detail.description, 'P2测试草稿摘要内容');
+    } finally {
+      book.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('generates monthly single-set archive with four-properties report, paper warning, and Excel/MD exports', () => {
+    const { dir, book } = makeTempBook();
+    try {
+      const p1 = createCustomer(book, { name: '=FORMULA_NAME公司', source: 'human' });
+      const cloudXml = readFileSync(path.join(FIXTURES_DIR, 'synthetic-einvoice-expense-cloud.xml'));
+      ingestXmlUpload(book, { originalFilename: 'cloud.xml', xmlBuffer: cloudXml, sourceChannel: 'manual_upload', partyId: p1 });
+      recordManualPaperExpenseInvoice(book, {
+        invoiceNo: 'PAPER-2026-0001',
+        issueDate: '2026-02-19',
+        sellerName: '出租车公司',
+        buyerName: '示例一人科技有限公司（合成演示主体）',
+        amountExTaxCents: 10000n,
+        taxCents: 0n,
+        partyId: p1,
+      });
+
+      const arc = generateMonthlyArchive(book, '2026-02', { createdBy: 'owner' });
+      assert.equal(arc.report.authenticity.ok, true);
+      assert.equal(arc.report.integrity.ok, true);
+      assert.equal(arc.report.usability.ok, true);
+      assert.equal(arc.report.security.ok, true);
+      assert.equal(arc.report.counts.xmlOriginals, 1);
+      assert.equal(arc.report.counts.paperInvoices, 1);
+      assert.equal(arc.report.complianceNotice, ARCHIVE_COMPLIANCE_NOTICE);
+      const mdReport = readFileSync(arc.reportPath, 'utf8');
+      assert.match(mdReport, /纸质原件/);
+      assert.match(mdReport, /PAPER-2026-0001/);
+
+      // Excel CSV has UTF-8 BOM & neutralizes leading '='
+      const csv = buildExcelCompatibleCsv(book, 'customers');
+      assert.equal(csv.startsWith('\uFEFF'), true);
+      assert.match(csv, /'=FORMULA_NAME公司/);
+
+      // Markdown summary contains core sections
+      const summaryMd = buildMarkdownSummary(book);
+      assert.match(summaryMd, /四数分离与简易利润表/);
+      assert.match(summaryMd, /CRM 客户台账与单客户净利/);
+    } finally {
+      book.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('modular MCP filters tools strictly, sets tax_period format description, and keeps human ops excluded', () => {
+    const crmOnly = getToolsForModules(parseModulesFlag('crm'));
+    assert.ok(crmOnly.every((t) => t.module === 'crm'));
+    assert.ok(crmOnly.some((t) => t.name === 'crm_list_customers'));
+    assert.equal(crmOnly.some((t) => t.name === 'ledger_get_summary'), false);
+
+    // P2 fix #2: tax_period explicitly documents format
+    const taxTool = MCP_TOOLS.find((t) => t.name === 'tax_advise_invoice');
+    const taxPeriodProp = ((taxTool?.inputSchema as { properties?: Record<string, { description?: string }> })?.properties?.tax_period);
+    assert.match(taxPeriodProp?.description ?? '', /YYYY-Qn/);
+    assert.match(taxPeriodProp?.description ?? '', /YYYY-MM/);
+
+    // Forbidden human actions must NEVER exist in MCP_TOOLS
+    const allNames = MCP_TOOLS.map((t) => t.name);
+    for (const forbidden of [
+      'ledger_post_draft',
+      'ledger_close_period',
+      'ledger_reverse_entry',
+      'settlement_allocate',
+      'void_draft_human',
+      'expense_reimburse_batch',
+      'expense_void_batch',
+      'archive_generate_official',
+    ]) {
+      assert.equal(allNames.includes(forbidden), false, `MCP must not expose ${forbidden}`);
+    }
+
+    const { dir, book } = makeTempBook();
+    try {
+      assert.throws(
+        () => handleMcpToolCall(book, 'ledger_get_summary', {}, parseModulesFlag('crm')),
+        /disabled module/,
+      );
+    } finally {
+      book.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('local 127.0.0.1 UI server blocks bad Host, bad Origin, and missing CSRF token', async () => {
+    const dir = mkdtempSync(path.join(os.tmpdir(), 'opcbot-ui-sec-'));
+    const srv = await startUiServer({ dataDir: dir, port: 0, openBrowser: false });
+    try {
+      const req = (pathStr: string, method: string, headers: Record<string, string>, body?: string) =>
+        new Promise<{ status: number; body: string }>((resolve, reject) => {
+          const r = http.request(
+            { hostname: '127.0.0.1', port: srv.port, path: pathStr, method, headers },
+            (res) => {
+              let data = '';
+              res.on('data', (c) => (data += c));
+              res.on('end', () => resolve({ status: res.statusCode ?? 0, body: data }));
+            },
+          );
+          r.on('error', reject);
+          if (body) r.write(body);
+          r.end();
+        });
+
+      // 1. Valid local GET works
+      const okGet = await req('/', 'GET', { Host: `127.0.0.1:${srv.port}` });
+      assert.equal(okGet.status, 200);
+      assert.match(okGet.body, /Merid-OPCbot/);
+
+      // 2. DNS rebinding Host rejected
+      const badHost = await req('/api/bootstrap', 'GET', { Host: 'evil.example.com' });
+      assert.equal(badHost.status, 403);
+
+      // 3. Cross-origin POST rejected
+      const badOrigin = await req(
+        '/api/customers',
+        'POST',
+        {
+          Host: `127.0.0.1:${srv.port}`,
+          Origin: 'http://evil.example.com',
+          'X-OPC-CSRF': srv.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        JSON.stringify({ name: 'hack' }),
+      );
+      assert.equal(badOrigin.status, 403);
+
+      // 4. Missing CSRF rejected
+      const noCsrf = await req(
+        '/api/customers',
+        'POST',
+        { Host: `127.0.0.1:${srv.port}`, 'Content-Type': 'application/json' },
+        JSON.stringify({ name: 'no-csrf' }),
+      );
+      assert.equal(noCsrf.status, 403);
+
+      // 5. Valid POST with CSRF succeeds
+      const okPost = await req(
+        '/api/customers',
+        'POST',
+        {
+          Host: `127.0.0.1:${srv.port}`,
+          Origin: `http://127.0.0.1:${srv.port}`,
+          'X-OPC-CSRF': srv.csrfToken,
+          'Content-Type': 'application/json',
+        },
+        JSON.stringify({ name: '合法本地客户' }),
+      );
+      assert.equal(okPost.status, 201);
+    } finally {
+      await srv.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

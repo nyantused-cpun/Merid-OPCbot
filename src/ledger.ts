@@ -28,18 +28,26 @@ const HUMAN_CONFIRMATION_BRAND: unique symbol = Symbol('HumanConfirmationToken')
 export interface HumanConfirmationToken {
   readonly [HUMAN_CONFIRMATION_BRAND]: true;
   readonly actorId: string;
-  readonly authContext: 'local_cli_tty' | 'local_cli_explicit_confirm' | 'human_test_harness';
+  readonly authContext:
+    | 'local_cli_tty'
+    | 'local_cli_explicit_confirm'
+    | 'local_web_human_confirm'
+    | 'human_test_harness';
   readonly expectedDraftVersion: bigint;
   readonly confirmedAt: string;
 }
 
 /**
  * Constructs a HumanConfirmationToken ONLY for independent human entry points
- * (local CLI confirmation flow or isolated tests). Never export through MCP.
+ * (local CLI confirmation flow, local authenticated web UI, or isolated tests). Never export through MCP.
  */
 export function issueHumanConfirmation(params: {
   actorId: string;
-  authContext: 'local_cli_tty' | 'local_cli_explicit_confirm' | 'human_test_harness';
+  authContext:
+    | 'local_cli_tty'
+    | 'local_cli_explicit_confirm'
+    | 'local_web_human_confirm'
+    | 'human_test_harness';
   expectedDraftVersion: bigint;
 }): HumanConfirmationToken {
   const actorId = params.actorId.trim();
@@ -659,7 +667,7 @@ export function voidDraftEntryHuman(
   return withWriteTransaction(handle.db, () => {
     const row = handle.db
       .prepare(
-        `SELECT id, status, draft_version, period, source_type, source_id, source_event
+        `SELECT id, status, draft_version, period, description, source_type, source_id, source_event
          FROM journal_entries WHERE id = ?`,
       )
       .get(params.entryId) as
@@ -668,6 +676,7 @@ export function voidDraftEntryHuman(
           status: string;
           draft_version: bigint;
           period: string;
+          description: string;
           source_type: string;
           source_id: string;
           source_event: string;
@@ -686,6 +695,14 @@ export function voidDraftEntryHuman(
       );
     }
 
+    const totalRow = handle.db
+      .prepare(
+        `SELECT COALESCE(SUM(CASE WHEN amount_cents > 0 THEN amount_cents ELSE 0 END), 0) AS debit_sum,
+                COUNT(*) AS line_count
+         FROM journal_lines WHERE entry_id = ?`,
+      )
+      .get(row.id) as { debit_sum: bigint; line_count: bigint };
+
     handle.db.prepare(`DELETE FROM journal_lines WHERE entry_id = ?`).run(row.id);
     handle.db.prepare(`DELETE FROM journal_entries WHERE id = ? AND status = 'draft'`).run(row.id);
 
@@ -699,6 +716,10 @@ export function voidDraftEntryHuman(
       detail: {
         period: row.period,
         draftVersion: row.draft_version.toString(),
+        description: row.description,
+        totalDebitCents: totalRow.debit_sum.toString(),
+        totalDebitYuan: formatCentsToYuan(totalRow.debit_sum),
+        lineCount: Number(totalRow.line_count),
         releasedSourceTriple,
         reason,
         authContext: confirmation.authContext,
