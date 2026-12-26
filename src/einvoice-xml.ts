@@ -31,6 +31,7 @@ import {
 import { writeAuditLog } from './ledger.js';
 
 export const SUPPORTED_EINVOICE_XML_SPEC = 'CN-EINV-XML-V1';
+export const COMPAT_EINVOICE_XML_SPEC = 'CN-EINV-XML-COMPAT';
 export const MAX_XML_BYTES = 512 * 1024; // 512 KB
 export const MAX_XML_DEPTH = 12;
 export const MAX_XML_NODES = 2000;
@@ -282,13 +283,221 @@ export interface ParsedEInvoice {
   lines: ParsedEInvoiceLine[];
 }
 
+function localTagName(tag: string): string {
+  const idx = tag.indexOf(':');
+  return idx >= 0 ? tag.slice(idx + 1) : tag;
+}
+
+function findFirstChild(node: XmlNode, aliases: readonly string[]): XmlNode | undefined {
+  const lower = new Set(aliases.map((a) => a.toLowerCase()));
+  return node.children.find((c) => lower.has(localTagName(c.tag).toLowerCase()));
+}
+
+function findChildText(node: XmlNode, aliases: readonly string[]): string | undefined {
+  const found = findFirstChild(node, aliases);
+  const txt = found?.text.trim();
+  return txt && txt.length > 0 ? txt : undefined;
+}
+
+function normalizeDateString(raw: string): string {
+  const t = raw.trim();
+  if (/^\d{4}-\d{2}-\d{2}/.test(t)) return t.slice(0, 10);
+  if (/^\d{8}/.test(t)) return `${t.slice(0, 4)}-${t.slice(4, 6)}-${t.slice(6, 8)}`;
+  const cn = /^(\d{4})年(\d{1,2})月(\d{1,2})日/.exec(t);
+  if (cn) return `${cn[1]}-${cn[2]!.padStart(2, '0')}-${cn[3]!.padStart(2, '0')}`;
+  return t;
+}
+
+function normalizeRateString(raw: string): string {
+  const t = raw.trim();
+  if (t.endsWith('%')) {
+    const num = Number.parseFloat(t.slice(0, -1));
+    if (Number.isFinite(num) && num >= 0 && num <= 100) {
+      return (num / 100).toFixed(4).replace(/\.?0+$/, '') || '0';
+    }
+  }
+  return t;
+}
+
+function parseCompatEInvoiceXml(root: XmlNode): ParsedEInvoice {
+  const eiInfo =
+    findFirstChild(root, ['EInvoiceData', 'Header', 'Fpxx', 'EI', 'InvoiceHeader']) ?? root;
+  const sellerInfo = findFirstChild(eiInfo, ['SellerInformation', 'Seller', 'Xsf', 'SellerInfo']) ??
+    findFirstChild(root, ['SellerInformation', 'Seller', 'Xsf', 'SellerInfo']);
+  const buyerInfo = findFirstChild(eiInfo, ['BuyerInformation', 'Buyer', 'Gmf', 'BuyerInfo']) ??
+    findFirstChild(root, ['BuyerInformation', 'Buyer', 'Gmf', 'BuyerInfo']);
+  const basicInfo =
+    findFirstChild(eiInfo, ['BasicInformation', 'TaxSupervisionInfo', 'BasicInfo']) ?? eiInfo;
+
+  const invoiceNo =
+    findChildText(basicInfo, ['EIid', 'InvoiceNumber', 'InvoiceNo', 'Fphm', 'DigitalInvoiceNo']) ??
+    findChildText(eiInfo, ['EIid', 'InvoiceNumber', 'InvoiceNo', 'Fphm', 'DigitalInvoiceNo']) ??
+    findChildText(root, ['EIid', 'InvoiceNumber', 'InvoiceNo', 'Fphm']);
+  if (!invoiceNo || !/^[0-9A-Za-z-]{6,32}$/.test(invoiceNo)) {
+    throw new XmlSecurityError(`missing or invalid compatible InvoiceNo: "${invoiceNo ?? ''}"`);
+  }
+
+  const rawDate =
+    findChildText(basicInfo, ['IssueTime', 'IssueDate', 'Kprq', 'InvoiceDate']) ??
+    findChildText(eiInfo, ['IssueTime', 'IssueDate', 'Kprq', 'InvoiceDate']) ??
+    findChildText(root, ['IssueTime', 'IssueDate', 'Kprq']);
+  const issueDate = rawDate ? normalizeDateString(rawDate) : '';
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(issueDate)) {
+    throw new XmlSecurityError(`missing or invalid compatible IssueDate: "${rawDate ?? ''}"`);
+  }
+
+  const rawDir = (findChildText(eiInfo, ['Direction', 'Dir']) ?? 'in').toLowerCase();
+  const rawKind = (
+    findChildText(basicInfo, ['GeneralOrSpecialVAT', 'InvoiceKind', 'Fplx']) ??
+    findChildText(eiInfo, ['InvoiceKind', 'Fplx']) ??
+    'normal'
+  ).toLowerCase();
+
+  let invoiceKind: ParsedEInvoice['invoiceKind'] = 'normal';
+  if (rawKind.includes('red') && rawKind.includes('spec')) invoiceKind = 'red_special';
+  else if (rawKind.includes('red') || rawKind.includes('红')) invoiceKind = 'red_normal';
+  else if (rawKind.includes('spec') || rawKind.includes('专') || rawKind === '01') invoiceKind = 'special';
+
+  const docType: ParsedEInvoice['docType'] =
+    invoiceKind === 'red_normal' || invoiceKind === 'red_special'
+      ? 'einvoice_red'
+      : rawDir === 'out'
+        ? 'einvoice_out'
+        : 'einvoice_in';
+
+  const sellerName =
+    (sellerInfo ? findChildText(sellerInfo, ['SellerName', 'Name', 'XsfMc', 'Mc']) : undefined) ??
+    findChildText(eiInfo, ['SellerName', 'XsfMc']) ??
+    '';
+  const sellerTaxId =
+    (sellerInfo ? findChildText(sellerInfo, ['SellerIdNum', 'TaxId', 'XsfNsrsbh', 'Nsrsbh']) : undefined) ??
+    findChildText(eiInfo, ['SellerIdNum', 'XsfNsrsbh']) ??
+    '';
+  const buyerName =
+    (buyerInfo ? findChildText(buyerInfo, ['BuyerName', 'Name', 'GmfMc', 'Mc']) : undefined) ??
+    findChildText(eiInfo, ['BuyerName', 'GmfMc']) ??
+    '';
+  const buyerTaxId =
+    (buyerInfo ? findChildText(buyerInfo, ['BuyerIdNum', 'TaxId', 'GmfNsrsbh', 'Nsrsbh']) : undefined) ??
+    findChildText(eiInfo, ['BuyerIdNum', 'GmfNsrsbh']) ??
+    '';
+
+  if (!sellerName || !buyerName) {
+    throw new XmlSecurityError('compatible XML missing Seller/Buyer name');
+  }
+
+  const totalExStr =
+    findChildText(basicInfo, ['TotalAmWithoutTax', 'AmountExTax', 'Hjje']) ??
+    findChildText(eiInfo, ['TotalAmWithoutTax', 'AmountExTax', 'Hjje']);
+  const totalTaxStr =
+    findChildText(basicInfo, ['TotalTaxAm', 'TaxAmount', 'Hjse']) ??
+    findChildText(eiInfo, ['TotalTaxAm', 'TaxAmount', 'Hjse']);
+  const totalIncStr =
+    findChildText(basicInfo, ['TotalTax-includedAmount', 'TotalTaxIncludedAmount', 'AmountIncTax', 'Jshj']) ??
+    findChildText(eiInfo, ['TotalTax-includedAmount', 'TotalTaxIncludedAmount', 'AmountIncTax', 'Jshj']);
+
+  if (!totalExStr || !totalTaxStr || !totalIncStr) {
+    throw new XmlSecurityError('compatible XML missing total ex-tax / tax / inc-tax fields');
+  }
+
+  const totalExTaxCents = parseYuanToCents(totalExStr);
+  const totalTaxCents = parseYuanToCents(totalTaxStr);
+  const totalIncTaxCents = parseYuanToCents(totalIncStr);
+  if (totalExTaxCents + totalTaxCents !== totalIncTaxCents) {
+    throw new XmlSecurityError('compatible XML totals mismatch: exTax + tax != incTax');
+  }
+
+  const itemsContainer =
+    findFirstChild(eiInfo, ['IssuItemInformationList', 'Items', 'Mxs', 'LineItems']) ?? eiInfo;
+  const itemNodes = itemsContainer.children.filter((c) => {
+    const ln = localTagName(c.tag).toLowerCase();
+    return ln === 'issuiteminformation' || ln === 'item' || ln === 'mx' || ln === 'lineitem';
+  });
+
+  const lines: ParsedEInvoiceLine[] = [];
+  if (itemNodes.length > 0) {
+    let sumEx = 0n;
+    let sumTax = 0n;
+    itemNodes.forEach((node, idx) => {
+      const itemName = findChildText(node, ['ItemName', 'Name', 'Xmmc']) ?? `明细行${idx + 1}`;
+      const taxClassCode = findChildText(node, ['SphFwssflhbbm', 'TaxClassCode', 'Spbm']) ?? null;
+      const exStr = findChildText(node, ['Amount', 'AmountExTax', 'Xmje']) ?? '0.00';
+      const taxStr = findChildText(node, ['ComTaxAm', 'TaxAmount', 'Se']) ?? '0.00';
+      const ex = parseYuanToCents(exStr);
+      const tax = parseYuanToCents(taxStr);
+      const rawRate = findChildText(node, ['TaxRate', 'Slv']) ?? '';
+      const taxRateBps = rawRate ? parseRateDecimalToBps(normalizeRateString(rawRate)) : null;
+      const taxTreatment: ParsedEInvoiceLine['taxTreatment'] =
+        tax === 0n && (rawRate === '0' || rawRate === '0%' || rawRate === '免税') ? 'exempt' : 'taxable';
+      sumEx += ex;
+      sumTax += tax;
+      lines.push({
+        lineNo: idx + 1,
+        itemName,
+        taxClassCode,
+        amountExTaxCents: ex,
+        taxCents: tax,
+        amountIncTaxCents: ex + tax,
+        taxRateBps,
+        taxTreatment,
+      });
+    });
+    if (sumEx !== totalExTaxCents || sumTax !== totalTaxCents) {
+      throw new XmlSecurityError('compatible XML item lines do not reconcile with header totals');
+    }
+  } else {
+    lines.push({
+      lineNo: 1,
+      itemName: '数电票汇总项目',
+      taxClassCode: null,
+      amountExTaxCents: totalExTaxCents,
+      taxCents: totalTaxCents,
+      amountIncTaxCents: totalIncTaxCents,
+      taxRateBps: null,
+      taxTreatment: totalTaxCents === 0n ? 'exempt' : 'taxable',
+    });
+  }
+
+  return {
+    specVersion: COMPAT_EINVOICE_XML_SPEC,
+    invoiceNo,
+    docType,
+    invoiceKind,
+    relatedBlueInvoiceNo: findChildText(basicInfo, ['OriginalInvoiceNo', 'RelatedBlueInvoiceNo']) ?? null,
+    issueDate,
+    currency: findChildText(eiInfo, ['Currency', 'Bz']) ?? 'CNY',
+    sellerName,
+    sellerTaxId,
+    buyerName,
+    buyerTaxId,
+    totalExTaxCents,
+    totalTaxCents,
+    totalIncTaxCents,
+    lines,
+  };
+}
+
 export function parseWhitelistedEInvoiceXml(xmlText: string): ParsedEInvoice {
   const root = parseSafeXml(xmlText);
-  if (root.tag !== 'EInvoice') {
+  const rootLocal = localTagName(root.tag);
+  if (rootLocal !== 'EInvoice') {
+    if (
+      rootLocal === 'EInvoiceData' ||
+      rootLocal === 'EI' ||
+      rootLocal === 'Invoice' ||
+      rootLocal === 'Fpxx'
+    ) {
+      return parseCompatEInvoiceXml(root);
+    }
     throw new XmlSecurityError(`unsupported XML root element <${root.tag}>; expected <EInvoice>`);
   }
 
-  const specVersion = requireChildText(root, 'SpecVersion');
+  const specVersionNode = getUniqueChild(root, 'SpecVersion');
+  if (!specVersionNode) {
+    // Common real e-invoice <EInvoice> wrapper without <SpecVersion>
+    return parseCompatEInvoiceXml(root);
+  }
+  const specVersion = specVersionNode.text.trim();
   if (specVersion !== SUPPORTED_EINVOICE_XML_SPEC) {
     throw new XmlSecurityError(
       `unsupported e-invoice XML SpecVersion "${specVersion}"; only "${SUPPORTED_EINVOICE_XML_SPEC}" is accepted in MVP`,
@@ -481,15 +690,104 @@ export function registerControlledImport(
   return { importId, sha256, byteSize: buf.length };
 }
 
+export function registerControlledImportBuffer(
+  handle: BookHandle,
+  params: {
+    sourceKind: 'einvoice_xml' | 'contract_text' | 'bank_receipt_json';
+    originalFilename: string;
+    content: Buffer;
+  },
+): { importId: string; sha256: string; byteSize: number } {
+  if (params.content.length === 0) {
+    throw new ControlledImportError('uploaded file is empty');
+  }
+  if (params.content.length > MAX_XML_BYTES * 2) {
+    throw new ControlledImportError(`file exceeds staging size limit (${params.content.length} bytes)`);
+  }
+  const sha256 = sha256Buffer(params.content);
+  const importId = `imp_${randomUUID().slice(0, 12)}`;
+  const safeBase = path.basename(params.originalFilename).replace(/[^\w.\-\u4e00-\u9fa5]/g, '_');
+  const ext = path.extname(safeBase).toLowerCase().replace(/[^.a-z0-9]/g, '') || '.xml';
+  const storedRelPath = path.posix.join('imports', `${importId}${ext}`);
+  const dest = resolveSafeSubpath(handle.dataDir, storedRelPath);
+  ensurePrivateDir(path.dirname(dest));
+  writeFileSync(dest, params.content);
+  ensurePrivateFile(dest);
+
+  withWriteTransaction(handle.db, () => {
+    handle.db
+      .prepare(
+        `INSERT INTO controlled_imports (
+           id, book_id, source_kind, original_filename, stored_rel_path,
+           sha256, byte_size, status, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, 'registered', ?)`,
+      )
+      .run(
+        importId,
+        handle.bookId,
+        params.sourceKind,
+        safeBase || `${importId}${ext}`,
+        storedRelPath,
+        sha256,
+        params.content.length,
+        new Date().toISOString(),
+      );
+  });
+
+  return { importId, sha256, byteSize: params.content.length };
+}
+
 export interface IngestEInvoiceResult {
   documentId: string;
   invoiceNo: string | null;
   status: 'ingested' | 'exception';
   mergedArtifact: boolean;
   exceptionReason: string | null;
+  titleMismatch: boolean;
+  titleMismatchReason: string | null;
   verificationStatus: 'unverified';
   usageConfirmStatus: 'not_confirmed';
   notice: string;
+}
+
+function normalizeCompanyName(s: string): string {
+  return s
+    .trim()
+    .toLowerCase()
+    .replace(/[\s()（）[\]【】·.,，。'"“”‘’]/g, '');
+}
+
+/**
+ * Compares invoice buyer title/taxId against the book's company_profile.
+ * Only flags mismatch for incoming expense invoices ('einvoice_in') when profile is configured.
+ */
+function checkBuyerTitleMismatch(
+  handle: BookHandle,
+  parsed: ParsedEInvoice,
+): { mismatch: boolean; reason: string | null } {
+  if (parsed.docType !== 'einvoice_in') {
+    return { mismatch: false, reason: null };
+  }
+  const profile = handle.db
+    .prepare(`SELECT legal_name, tax_id FROM company_profile WHERE book_id = ?`)
+    .get(handle.bookId) as { legal_name: string; tax_id: string | null } | undefined;
+  if (!profile) {
+    return { mismatch: false, reason: null };
+  }
+  const reasons: string[] = [];
+  if (normalizeCompanyName(parsed.buyerName) !== normalizeCompanyName(profile.legal_name)) {
+    reasons.push(`抬头不符：票面购买方「${parsed.buyerName}」≠ 本主体「${profile.legal_name}」`);
+  }
+  if (
+    profile.tax_id &&
+    parsed.buyerTaxId &&
+    parsed.buyerTaxId.trim().toUpperCase() !== profile.tax_id.trim().toUpperCase()
+  ) {
+    reasons.push(`税号不符：票面购买方税号与本主体档案不一致`);
+  }
+  return reasons.length > 0
+    ? { mismatch: true, reason: reasons.join('；') }
+    : { mismatch: false, reason: null };
 }
 
 /**
@@ -502,6 +800,10 @@ export function ingestEInvoiceByImportId(
     importId: string;
     contractId?: string;
     milestoneId?: string;
+    partyId?: string;
+    sourceChannel?: 'manual_upload' | 'local_maildir' | 'imap' | 'controlled_import';
+    expenseCategory?: string;
+    isPaperInvoice?: boolean;
     actorKind?: 'human' | 'mcp_tool';
     actorId?: string;
   },
@@ -588,6 +890,8 @@ export function ingestEInvoiceByImportId(
       status: 'exception',
       mergedArtifact: false,
       exceptionReason: reason,
+      titleMismatch: false,
+      titleMismatchReason: null,
       verificationStatus: 'unverified',
       usageConfirmStatus: 'not_confirmed',
       notice: 'XML 解析/版本/安全校验失败，已强制进入人工复核异常队列，未自动入账。',
@@ -652,6 +956,8 @@ export function ingestEInvoiceByImportId(
           status: 'exception',
           mergedArtifact: false,
           exceptionReason: reason,
+          titleMismatch: false,
+          titleMismatchReason: null,
           verificationStatus: 'unverified',
           usageConfirmStatus: 'not_confirmed',
           notice: reason,
@@ -679,6 +985,8 @@ export function ingestEInvoiceByImportId(
         status: existing.status === 'exception' ? 'exception' : 'ingested',
         mergedArtifact: true,
         exceptionReason: null,
+        titleMismatch: false,
+        titleMismatchReason: null,
         verificationStatus: 'unverified',
         usageConfirmStatus: 'not_confirmed',
         notice: '同票号同内容重复导入，已合并原件记录，不重复建票或入账。',
@@ -705,21 +1013,25 @@ export function ingestEInvoiceByImportId(
       buyerName: parsed.buyerName,
     });
 
+    const titleCheck = checkBuyerTitleMismatch(handle, parsed);
+
     handle.db
       .prepare(
         `INSERT INTO documents (
-           id, book_id, contract_id, milestone_id, doc_type, dedup_namespace, dedup_key,
+           id, book_id, contract_id, milestone_id, party_id, doc_type, dedup_namespace, dedup_key,
            invoice_no, invoice_kind, related_blue_invoice_no, issue_date,
            total_ex_tax_cents, total_tax_cents, total_inc_tax_cents, currency,
            raw_format, spec_version, verification_status, usage_confirm_status,
-           status, content_hash, parsed_json, created_at
-         ) VALUES (?, ?, ?, ?, ?, 'cn_einvoice_no', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'xml', ?, 'unverified', 'not_confirmed', 'ingested', ?, ?, ?)`,
+           status, content_hash, parsed_json, buyer_name, buyer_tax_id, seller_name, seller_tax_id,
+           source_channel, is_paper_invoice, title_mismatch, title_mismatch_reason, expense_category, created_at
+         ) VALUES (?, ?, ?, ?, ?, ?, 'cn_einvoice_no', ?, ?, ?, ?, ?, ?, ?, ?, ?, 'xml', ?, 'unverified', 'not_confirmed', 'ingested', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       )
       .run(
         docId,
         handle.bookId,
         params.contractId ?? null,
         params.milestoneId ?? null,
+        params.partyId ?? null,
         parsed.docType,
         parsed.invoiceNo,
         parsed.invoiceNo,
@@ -733,6 +1045,15 @@ export function ingestEInvoiceByImportId(
         parsed.specVersion,
         contentHash,
         parsedJson,
+        parsed.buyerName,
+        parsed.buyerTaxId,
+        parsed.sellerName,
+        parsed.sellerTaxId,
+        params.sourceChannel ?? 'controlled_import',
+        params.isPaperInvoice ? 1 : 0,
+        titleCheck.mismatch ? 1 : 0,
+        titleCheck.reason,
+        params.expenseCategory ?? null,
         now,
       );
 
@@ -787,9 +1108,13 @@ export function ingestEInvoiceByImportId(
       status: 'ingested',
       mergedArtifact: false,
       exceptionReason: null,
+      titleMismatch: titleCheck.mismatch,
+      titleMismatchReason: titleCheck.reason,
       verificationStatus: 'unverified',
       usageConfirmStatus: 'not_confirmed',
-      notice: '解析成功不等于票据已查验真伪、可抵扣或已入账；查验与用途确认须另行通过官方渠道核实并记录。',
+      notice: titleCheck.mismatch
+        ? `抬头预警：${titleCheck.reason}。解析成功不等于查验真伪或已入账。`
+        : '解析成功不等于票据已查验真伪、可抵扣或已入账；查验与用途确认须另行通过官方渠道核实并记录。',
     };
   });
 }

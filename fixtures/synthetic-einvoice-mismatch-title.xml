@@ -1,0 +1,33 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<EInvoice>
+  <SpecVersion>CN-EINV-XML-V1</SpecVersion>
+  <InvoiceNo>26312000000000002099</InvoiceNo>
+  <Direction>in</Direction>
+  <InvoiceKind>normal</InvoiceKind>
+  <IssueDate>2026-02-18</IssueDate>
+  <Currency>CNY</Currency>
+  <Seller>
+    <Name>合成差旅酒店管理有限公司</Name>
+    <TaxId>91000000DEMO0088X8</TaxId>
+  </Seller>
+  <Buyer>
+    <Name>错误的个人或他人抬头（合成测试预警）</Name>
+    <TaxId>91000000WRONG0001X</TaxId>
+  </Buyer>
+  <Totals>
+    <AmountExTax>500.00</AmountExTax>
+    <TaxAmount>15.00</TaxAmount>
+    <AmountIncTax>515.00</AmountIncTax>
+  </Totals>
+  <Items>
+    <Item>
+      <Name>*住宿服务*差旅住宿费（合成抬头不符样本）</Name>
+      <TaxClassCode>3070402000000000000</TaxClassCode>
+      <AmountExTax>500.00</AmountExTax>
+      <TaxRate>0.03</TaxRate>
+      <TaxAmount>15.00</TaxAmount>
+      <AmountIncTax>515.00</AmountIncTax>
+      <TaxTreatment>taxable</TaxTreatment>
+    </Item>
+  </Items>
+</EInvoice>

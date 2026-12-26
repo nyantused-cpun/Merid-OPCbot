@@ -11,7 +11,7 @@ import {
 import { createHash, randomUUID } from 'node:crypto';
 import path from 'node:path';
 
-export const SCHEMA_VERSION = '1';
+export const SCHEMA_VERSION = '2';
 export const DEFAULT_BUSY_TIMEOUT_MS = 5000;
 
 export class RetryableLockError extends Error {
@@ -343,6 +343,114 @@ CREATE TABLE IF NOT EXISTS audit_log (
   created_at TEXT NOT NULL
 ) STRICT;
 
+-- === V2 FULL EDITION: CRM, CONTRACT EXT, EXPENSE POOL & ELECTRONIC ARCHIVE ===
+
+CREATE TABLE IF NOT EXISTS party_aliases (
+  id TEXT PRIMARY KEY,
+  book_id TEXT NOT NULL,
+  party_id TEXT NOT NULL REFERENCES parties(id),
+  alias TEXT NOT NULL,
+  normalized_alias TEXT NOT NULL,
+  created_at TEXT NOT NULL,
+  UNIQUE(book_id, normalized_alias)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS party_field_locks (
+  party_id TEXT NOT NULL REFERENCES parties(id),
+  field_name TEXT NOT NULL,
+  value_json TEXT NOT NULL,
+  source TEXT NOT NULL CHECK(source IN ('human', 'doc', 'ai')),
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (party_id, field_name)
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS party_timeline (
+  id TEXT PRIMARY KEY,
+  book_id TEXT NOT NULL,
+  party_id TEXT NOT NULL REFERENCES parties(id),
+  event_type TEXT NOT NULL,
+  field_name TEXT,
+  old_value TEXT,
+  new_value TEXT,
+  source TEXT NOT NULL CHECK(source IN ('human', 'doc', 'ai')),
+  relation TEXT NOT NULL CHECK(relation IN ('note', 'unchanged', 'supersedes', 'conflict')),
+  summary TEXT NOT NULL,
+  resolved INTEGER NOT NULL DEFAULT 0 CHECK(resolved IN (0, 1)),
+  created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TABLE IF NOT EXISTS expense_batches (
+  id TEXT PRIMARY KEY,
+  book_id TEXT NOT NULL,
+  title TEXT NOT NULL,
+  party_id TEXT REFERENCES parties(id),
+  contract_id TEXT REFERENCES contracts(id),
+  status TEXT NOT NULL CHECK(status IN ('draft', 'reimbursed', 'voided')),
+  expense_category TEXT NOT NULL DEFAULT 'general_admin',
+  total_ex_tax_cents INTEGER NOT NULL CHECK(total_ex_tax_cents >= 0),
+  total_tax_cents INTEGER NOT NULL CHECK(total_tax_cents >= 0),
+  total_inc_tax_cents INTEGER NOT NULL CHECK(total_inc_tax_cents >= 0),
+  note TEXT,
+  created_at TEXT NOT NULL,
+  reimbursed_at TEXT,
+  reimbursed_by TEXT,
+  erp_entry_id TEXT REFERENCES journal_entries(id)
+) STRICT;
+
+-- Hard dedup at DB level: an invoice document can belong to at most one active/reimbursed expense batch!
+CREATE TABLE IF NOT EXISTS expense_batch_items (
+  id TEXT PRIMARY KEY,
+  batch_id TEXT NOT NULL REFERENCES expense_batches(id),
+  document_id TEXT NOT NULL UNIQUE REFERENCES documents(id),
+  amount_ex_tax_cents INTEGER NOT NULL,
+  tax_cents INTEGER NOT NULL,
+  amount_inc_tax_cents INTEGER NOT NULL,
+  created_at TEXT NOT NULL
+) STRICT;
+
+-- Immutable monthly electronic accounting archive bundle registry (single-set ready).
+CREATE TABLE IF NOT EXISTS archive_bundles (
+  id TEXT PRIMARY KEY,
+  book_id TEXT NOT NULL,
+  archive_month TEXT NOT NULL,
+  bundle_dir TEXT NOT NULL,
+  manifest_sha256 TEXT NOT NULL,
+  authenticity_ok INTEGER NOT NULL CHECK(authenticity_ok IN (0, 1)),
+  integrity_ok INTEGER NOT NULL CHECK(integrity_ok IN (0, 1)),
+  usability_ok INTEGER NOT NULL CHECK(usability_ok IN (0, 1)),
+  security_ok INTEGER NOT NULL CHECK(security_ok IN (0, 1)),
+  paper_invoice_count INTEGER NOT NULL DEFAULT 0 CHECK(paper_invoice_count >= 0),
+  report_json TEXT NOT NULL,
+  created_by TEXT NOT NULL,
+  created_at TEXT NOT NULL
+) STRICT;
+
+CREATE TRIGGER IF NOT EXISTS trg_archive_no_update
+BEFORE UPDATE ON archive_bundles
+BEGIN
+  SELECT RAISE(ABORT, 'archive_bundles records are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_archive_no_delete
+BEFORE DELETE ON archive_bundles
+BEGIN
+  SELECT RAISE(ABORT, 'archive_bundles records are immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_expense_batch_no_delete_reimbursed
+BEFORE DELETE ON expense_batches
+WHEN OLD.status = 'reimbursed'
+BEGIN
+  SELECT RAISE(ABORT, 'reimbursed expense batch is immutable');
+END;
+
+CREATE TRIGGER IF NOT EXISTS trg_expense_batch_no_revert_reimbursed
+BEFORE UPDATE ON expense_batches
+WHEN OLD.status = 'reimbursed' AND NEW.status != 'reimbursed'
+BEGIN
+  SELECT RAISE(ABORT, 'reimbursed expense batch status cannot be reverted');
+END;
+
 -- === DATABASE-LEVEL IMMUTABILITY & INTEGRITY TRIGGERS ===
 
 -- 1. Forbid direct insert of posted journal entries (must start as draft).
@@ -664,6 +772,62 @@ BEGIN
 END;
 `;
 
+function ensureColumn(
+  db: DatabaseSync,
+  table: string,
+  column: string,
+  definition: string,
+): void {
+  const cols = db.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+  if (!cols.some((c) => c.name === column)) {
+    db.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${definition};`);
+  }
+}
+
+function migrateSchemaV2(db: DatabaseSync): void {
+  // Parties (CRM)
+  ensureColumn(db, 'parties', 'stage', `TEXT NOT NULL DEFAULT 'lead'`);
+  ensureColumn(db, 'parties', 'contact_name', `TEXT`);
+  ensureColumn(db, 'parties', 'contact_title', `TEXT`);
+  ensureColumn(db, 'parties', 'contact_phone', `TEXT`);
+  ensureColumn(db, 'parties', 'contact_email', `TEXT`);
+  ensureColumn(db, 'parties', 'invoice_title', `TEXT`);
+  ensureColumn(db, 'parties', 'bank_name', `TEXT`);
+  ensureColumn(db, 'parties', 'bank_account', `TEXT`);
+  ensureColumn(db, 'parties', 'notes', `TEXT`);
+  ensureColumn(db, 'parties', 'updated_at', `TEXT`);
+
+  // Contracts (CLO / IP linkage)
+  ensureColumn(db, 'contracts', 'contract_no', `TEXT`);
+  ensureColumn(db, 'contracts', 'signed_date', `TEXT`);
+  ensureColumn(db, 'contracts', 'notes', `TEXT`);
+  ensureColumn(db, 'contracts', 'raw_text', `TEXT`);
+  ensureColumn(db, 'contracts', 'ip_review_status', `TEXT NOT NULL DEFAULT 'not_reviewed'`);
+
+  // Milestones
+  ensureColumn(db, 'contract_milestones', 'due_date', `TEXT`);
+
+  // Documents (Expense pool & buyer title check)
+  ensureColumn(db, 'documents', 'party_id', `TEXT REFERENCES parties(id)`);
+  ensureColumn(db, 'documents', 'buyer_name', `TEXT`);
+  ensureColumn(db, 'documents', 'buyer_tax_id', `TEXT`);
+  ensureColumn(db, 'documents', 'seller_name', `TEXT`);
+  ensureColumn(db, 'documents', 'seller_tax_id', `TEXT`);
+  ensureColumn(db, 'documents', 'source_channel', `TEXT NOT NULL DEFAULT 'controlled_import'`);
+  ensureColumn(db, 'documents', 'is_paper_invoice', `INTEGER NOT NULL DEFAULT 0`);
+  ensureColumn(db, 'documents', 'title_mismatch', `INTEGER NOT NULL DEFAULT 0`);
+  ensureColumn(db, 'documents', 'title_mismatch_reason', `TEXT`);
+  ensureColumn(db, 'documents', 'expense_category', `TEXT`);
+
+  // Update schema_version marker if older
+  const verRow = db
+    .prepare(`SELECT value FROM schema_meta WHERE key = 'schema_version'`)
+    .get() as { value: string } | undefined;
+  if (verRow && verRow.value !== SCHEMA_VERSION) {
+    db.prepare(`UPDATE schema_meta SET value = ? WHERE key = 'schema_version'`).run(SCHEMA_VERSION);
+  }
+}
+
 export function openBook(
   dataDir: string,
   options?: { dbFilename?: string; bookId?: string; busyTimeoutMs?: number },
@@ -672,6 +836,8 @@ export function openBook(
   ensurePrivateDir(path.join(dataDir, 'imports'));
   ensurePrivateDir(path.join(dataDir, 'artifacts'));
   ensurePrivateDir(path.join(dataDir, 'exports'));
+  ensurePrivateDir(path.join(dataDir, 'archives'));
+  ensurePrivateDir(path.join(dataDir, 'mail-inbox'));
 
   const dbFilename = options?.dbFilename ?? 'ledger.sqlite';
   const dbPath = path.join(dataDir, dbFilename);
@@ -683,6 +849,7 @@ export function openBook(
   db.exec(`PRAGMA journal_mode = WAL;`);
   db.exec(`PRAGMA synchronous = FULL;`);
   db.exec(SCHEMA_SQL);
+  migrateSchemaV2(db);
   ensurePrivateFile(dbPath);
 
   let bookId = options?.bookId ?? '';

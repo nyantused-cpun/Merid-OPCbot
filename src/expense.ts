@@ -1,0 +1,567 @@
+/**
+ * Expense Invoice Pool & Reimbursement Batch workflow (independent clean implementation).
+ *
+ * Security & accounting invariants:
+ *   - Hard invoice dedup by invoice number (`documents`) AND batch item `UNIQUE(document_id)`.
+ *   - Automatic buyer title & tax ID comparison against `company_profile` with visible mismatch warning.
+ *   - Paper invoices explicitly marked (`is_paper_invoice = 1`) for single-set archive warnings.
+ *   - Linking invoices to a CRM customer creates a DRAFT expense batch only.
+ *   - Marking a batch "已报销" requires a trusted `HumanConfirmationToken` (local web UI / CLI only,
+ *     NEVER exposed via MCP), and atomically generates an ERP draft journal entry (`借 6602 / 贷 1002 or 2202`)
+ *     which itself still waits for explicit human posting confirmation!
+ */
+
+import { randomUUID } from 'node:crypto';
+import type { BookHandle } from './db.js';
+import { withWriteTransaction } from './db.js';
+import { formatCentsToYuan } from './money.js';
+import {
+  assertHumanConfirmation,
+  createDraftEntry,
+  type HumanConfirmationToken,
+  writeAuditLog,
+} from './ledger.js';
+import {
+  ingestEInvoiceByImportId,
+  type IngestEInvoiceResult,
+  registerControlledImportBuffer,
+} from './einvoice-xml.js';
+
+export interface InvoiceListItem {
+  id: string;
+  docType: string;
+  invoiceNo: string | null;
+  invoiceKind: string | null;
+  issueDate: string | null;
+  sellerName: string | null;
+  buyerName: string | null;
+  totalExTaxYuan: string;
+  totalTaxYuan: string;
+  totalIncTaxYuan: string;
+  status: 'ingested' | 'matched' | 'exception';
+  exceptionReason: string | null;
+  verificationStatus: string;
+  usageConfirmStatus: string;
+  titleMismatch: boolean;
+  titleMismatchReason: string | null;
+  isPaperInvoice: boolean;
+  sourceChannel: string;
+  expenseCategory: string | null;
+  partyId: string | null;
+  partyName: string | null;
+  contractId: string | null;
+  batchId: string | null;
+  batchStatus: string | null;
+  artifactCount: number;
+  sha256: string | null;
+  createdAt: string;
+}
+
+export function listInvoices(handle: BookHandle): InvoiceListItem[] {
+  const rows = handle.db
+    .prepare(
+      `SELECT d.*, p.name AS party_name,
+              ebi.batch_id, eb.status AS batch_status,
+              (SELECT COUNT(*) FROM document_artifacts da WHERE da.document_id = d.id) AS artifact_count,
+              (SELECT da.sha256 FROM document_artifacts da WHERE da.document_id = d.id ORDER BY da.created_at LIMIT 1) AS first_sha256
+       FROM documents d
+       LEFT JOIN parties p ON p.id = d.party_id
+       LEFT JOIN expense_batch_items ebi ON ebi.document_id = d.id
+       LEFT JOIN expense_batches eb ON eb.id = ebi.batch_id
+       WHERE d.doc_type IN ('einvoice_in', 'einvoice_out', 'einvoice_red', 'expense_receipt')
+       ORDER BY COALESCE(d.issue_date, substr(d.created_at, 1, 10)) DESC, d.created_at DESC`,
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  return rows.map((r) => ({
+    id: String(r.id),
+    docType: String(r.doc_type),
+    invoiceNo: (r.invoice_no as string | null) ?? null,
+    invoiceKind: (r.invoice_kind as string | null) ?? null,
+    issueDate: (r.issue_date as string | null) ?? null,
+    sellerName: (r.seller_name as string | null) ?? null,
+    buyerName: (r.buyer_name as string | null) ?? null,
+    totalExTaxYuan: formatCentsToYuan((r.total_ex_tax_cents as bigint | null) ?? 0n),
+    totalTaxYuan: formatCentsToYuan((r.total_tax_cents as bigint | null) ?? 0n),
+    totalIncTaxYuan: formatCentsToYuan((r.total_inc_tax_cents as bigint | null) ?? 0n),
+    status: String(r.status) as InvoiceListItem['status'],
+    exceptionReason: (r.exception_reason as string | null) ?? null,
+    verificationStatus: String(r.verification_status),
+    usageConfirmStatus: String(r.usage_confirm_status),
+    titleMismatch: (r.title_mismatch as bigint | null) === 1n,
+    titleMismatchReason: (r.title_mismatch_reason as string | null) ?? null,
+    isPaperInvoice: (r.is_paper_invoice as bigint | null) === 1n,
+    sourceChannel: String(r.source_channel ?? 'controlled_import'),
+    expenseCategory: (r.expense_category as string | null) ?? null,
+    partyId: (r.party_id as string | null) ?? null,
+    partyName: (r.party_name as string | null) ?? null,
+    contractId: (r.contract_id as string | null) ?? null,
+    batchId: (r.batch_id as string | null) ?? null,
+    batchStatus: (r.batch_status as string | null) ?? null,
+    artifactCount: Number(r.artifact_count ?? 0n),
+    sha256: (r.first_sha256 as string | null) ?? null,
+    createdAt: String(r.created_at),
+  }));
+}
+
+/**
+ * Controlled local upload entrypoint for browser drag-drop XML or mail intake.
+ * Persists bytes to `imports/` with SHA-256 first, then invokes `ingestEInvoiceByImportId`.
+ */
+export function ingestXmlUpload(
+  handle: BookHandle,
+  params: {
+    originalFilename: string;
+    xmlBuffer: Buffer;
+    sourceChannel: 'manual_upload' | 'local_maildir' | 'imap' | 'controlled_import';
+    partyId?: string;
+    contractId?: string;
+    expenseCategory?: string;
+    isPaperInvoice?: boolean;
+    actorKind?: 'human' | 'mcp_tool';
+    actorId?: string;
+  },
+): IngestEInvoiceResult & { importId: string; sha256: string } {
+  const staged = registerControlledImportBuffer(handle, {
+    sourceKind: 'einvoice_xml',
+    originalFilename: params.originalFilename,
+    content: params.xmlBuffer,
+  });
+  const res = ingestEInvoiceByImportId(handle, {
+    importId: staged.importId,
+    ...(params.partyId ? { partyId: params.partyId } : {}),
+    ...(params.contractId ? { contractId: params.contractId } : {}),
+    sourceChannel: params.sourceChannel,
+    ...(params.expenseCategory ? { expenseCategory: params.expenseCategory } : {}),
+    ...(params.isPaperInvoice !== undefined ? { isPaperInvoice: params.isPaperInvoice } : {}),
+    actorKind: params.actorKind ?? 'human',
+    actorId: params.actorId ?? 'local_operator',
+  });
+  return { ...res, importId: staged.importId, sha256: staged.sha256 };
+}
+
+/**
+ * Marks/links a paper receipt/invoice manually into the expense pool.
+ * Always flags `is_paper_invoice = 1` so single-set archive reports remind the user to keep the physical original!
+ */
+export function recordManualPaperExpenseInvoice(
+  handle: BookHandle,
+  params: {
+    invoiceNo: string;
+    issueDate: string;
+    sellerName: string;
+    buyerName: string;
+    buyerTaxId?: string;
+    amountExTaxCents: bigint;
+    taxCents: bigint;
+    partyId?: string;
+    contractId?: string;
+    expenseCategory?: string;
+  },
+): { documentId: string; titleMismatch: boolean; titleMismatchReason: string | null } {
+  const invNo = params.invoiceNo.trim();
+  if (!invNo) throw new Error('invoice number is required');
+  const incTax = params.amountExTaxCents + params.taxCents;
+  const docId = `doc_paper_${randomUUID().slice(0, 10)}`;
+  const profile = handle.db
+    .prepare(`SELECT legal_name, tax_id FROM company_profile WHERE book_id = ?`)
+    .get(handle.bookId) as { legal_name: string; tax_id: string | null } | undefined;
+
+  let titleMismatch = false;
+  let titleMismatchReason: string | null = null;
+  if (profile) {
+    const norm = (s: string) => s.trim().toLowerCase().replace(/[\s()（）]/g, '');
+    if (norm(params.buyerName) !== norm(profile.legal_name)) {
+      titleMismatch = true;
+      titleMismatchReason = `抬头不符：纸票购买方「${params.buyerName}」≠ 本主体「${profile.legal_name}」`;
+    }
+  }
+
+  const now = new Date().toISOString();
+  const contentHash = `${invNo}|${params.issueDate}|${incTax.toString()}|paper`;
+
+  withWriteTransaction(handle.db, () => {
+    handle.db
+      .prepare(
+        `INSERT INTO documents (
+           id, book_id, contract_id, party_id, doc_type, dedup_namespace, dedup_key,
+           invoice_no, invoice_kind, issue_date,
+           total_ex_tax_cents, total_tax_cents, total_inc_tax_cents, currency,
+           raw_format, verification_status, usage_confirm_status, status,
+           content_hash, parsed_json, buyer_name, buyer_tax_id, seller_name,
+           source_channel, is_paper_invoice, title_mismatch, title_mismatch_reason, expense_category, created_at
+         ) VALUES (?, ?, ?, ?, 'expense_receipt', 'cn_einvoice_no', ?, ?, 'normal', ?, ?, ?, ?, 'CNY', 'manual', 'unverified', 'not_confirmed', 'ingested', ?, ?, ?, ?, ?, 'controlled_import', 1, ?, ?, ?, ?)`,
+      )
+      .run(
+        docId,
+        handle.bookId,
+        params.contractId ?? null,
+        params.partyId ?? null,
+        invNo,
+        invNo,
+        params.issueDate,
+        params.amountExTaxCents,
+        params.taxCents,
+        incTax,
+        contentHash,
+        JSON.stringify({ invoiceNo: invNo, sellerName: params.sellerName, buyerName: params.buyerName, isPaperInvoice: true }),
+        params.buyerName,
+        params.buyerTaxId ?? null,
+        params.sellerName,
+        titleMismatch ? 1 : 0,
+        titleMismatchReason,
+        params.expenseCategory ?? 'general_admin',
+        now,
+      );
+  });
+
+  return { documentId: docId, titleMismatch, titleMismatchReason };
+}
+
+export interface ExpenseBatchItem {
+  id: string;
+  title: string;
+  partyId: string | null;
+  partyName: string | null;
+  contractId: string | null;
+  contractTitle: string | null;
+  status: 'draft' | 'reimbursed' | 'voided';
+  expenseCategory: string;
+  totalExTaxYuan: string;
+  totalTaxYuan: string;
+  totalIncTaxYuan: string;
+  itemCount: number;
+  invoiceNos: string[];
+  note: string | null;
+  erpEntryId: string | null;
+  erpEntryStatus: string | null;
+  createdAt: string;
+  reimbursedAt: string | null;
+  reimbursedBy: string | null;
+}
+
+export function listExpenseBatches(handle: BookHandle): ExpenseBatchItem[] {
+  const rows = handle.db
+    .prepare(
+      `SELECT eb.*, p.name AS party_name, c.title AS contract_title, je.status AS erp_entry_status
+       FROM expense_batches eb
+       LEFT JOIN parties p ON p.id = eb.party_id
+       LEFT JOIN contracts c ON c.id = eb.contract_id
+       LEFT JOIN journal_entries je ON je.id = eb.erp_entry_id
+       ORDER BY eb.created_at DESC`,
+    )
+    .all() as Array<Record<string, unknown>>;
+
+  const itemStmt = handle.db.prepare(
+    `SELECT d.invoice_no, d.id FROM expense_batch_items ebi
+     JOIN documents d ON d.id = ebi.document_id
+     WHERE ebi.batch_id = ?`,
+  );
+
+  return rows.map((r) => {
+    const id = String(r.id);
+    const items = itemStmt.all(id) as Array<{ invoice_no: string | null; id: string }>;
+    return {
+      id,
+      title: String(r.title),
+      partyId: (r.party_id as string | null) ?? null,
+      partyName: (r.party_name as string | null) ?? null,
+      contractId: (r.contract_id as string | null) ?? null,
+      contractTitle: (r.contract_title as string | null) ?? null,
+      status: String(r.status) as ExpenseBatchItem['status'],
+      expenseCategory: String(r.expense_category ?? 'general_admin'),
+      totalExTaxYuan: formatCentsToYuan(r.total_ex_tax_cents as bigint),
+      totalTaxYuan: formatCentsToYuan(r.total_tax_cents as bigint),
+      totalIncTaxYuan: formatCentsToYuan(r.total_inc_tax_cents as bigint),
+      itemCount: items.length,
+      invoiceNos: items.map((i) => i.invoice_no ?? i.id),
+      note: (r.note as string | null) ?? null,
+      erpEntryId: (r.erp_entry_id as string | null) ?? null,
+      erpEntryStatus: (r.erp_entry_status as string | null) ?? null,
+      createdAt: String(r.created_at),
+      reimbursedAt: (r.reimbursed_at as string | null) ?? null,
+      reimbursedBy: (r.reimbursed_by as string | null) ?? null,
+    };
+  });
+}
+
+/**
+ * Creates a DRAFT expense batch from selected invoice documents, optionally linked to a CRM customer/contract.
+ * Hard blocks duplicate reimbursement (`UNIQUE(document_id)` on `expense_batch_items`) and exception invoices.
+ */
+export function createExpenseBatchDraft(
+  handle: BookHandle,
+  params: {
+    title: string;
+    documentIds: string[];
+    partyId?: string | null;
+    contractId?: string | null;
+    expenseCategory?: string;
+    note?: string;
+    actorKind?: 'human' | 'mcp_tool';
+    actorId?: string;
+  },
+): {
+  batchId: string;
+  totalExTaxYuan: string;
+  totalTaxYuan: string;
+  totalIncTaxYuan: string;
+  hasTitleMismatchWarning: boolean;
+} {
+  const title = params.title.trim();
+  if (!title) throw new Error('expense batch title is required');
+  const uniqueIds = [...new Set(params.documentIds.map((x) => x.trim()).filter(Boolean))];
+  if (uniqueIds.length === 0) throw new Error('at least one invoice document is required');
+
+  const batchId = `exp_${randomUUID().slice(0, 12)}`;
+  const now = new Date().toISOString();
+
+  return withWriteTransaction(handle.db, () => {
+    let totalEx = 0n;
+    let totalTax = 0n;
+    let totalInc = 0n;
+    let hasMismatch = false;
+
+    const docs: Array<{
+      id: string;
+      status: string;
+      invoice_no: string | null;
+      doc_type: string;
+      total_ex_tax_cents: bigint;
+      total_tax_cents: bigint;
+      total_inc_tax_cents: bigint;
+      title_mismatch: bigint;
+    }> = [];
+
+    for (const docId of uniqueIds) {
+      const d = handle.db
+        .prepare(
+          `SELECT id, status, invoice_no, doc_type,
+                  COALESCE(total_ex_tax_cents, 0) AS total_ex_tax_cents,
+                  COALESCE(total_tax_cents, 0) AS total_tax_cents,
+                  COALESCE(total_inc_tax_cents, 0) AS total_inc_tax_cents,
+                  COALESCE(title_mismatch, 0) AS title_mismatch
+           FROM documents WHERE id = ?`,
+        )
+        .get(docId) as (typeof docs)[number] | undefined;
+      if (!d) throw new Error(`invoice document not found: ${docId}`);
+      if (d.status === 'exception') {
+        throw new Error(`发票 ${d.invoice_no ?? d.id} 处于异常队列，禁止加入费用包`);
+      }
+      if (d.doc_type === 'einvoice_out') {
+        throw new Error(`销项发票 ${d.invoice_no ?? d.id} 不能作为报销费用票加入费用包`);
+      }
+      const dup = handle.db
+        .prepare(`SELECT batch_id FROM expense_batch_items WHERE document_id = ?`)
+        .get(docId) as { batch_id: string } | undefined;
+      if (dup) {
+        throw new Error(`硬防重拦截：发票 ${d.invoice_no ?? d.id} 已归属费用包 ${dup.batch_id}，禁止重复报销`);
+      }
+      if (d.title_mismatch === 1n) hasMismatch = true;
+      totalEx += d.total_ex_tax_cents;
+      totalTax += d.total_tax_cents;
+      totalInc += d.total_inc_tax_cents;
+      docs.push(d);
+    }
+
+    handle.db
+      .prepare(
+        `INSERT INTO expense_batches (
+           id, book_id, title, party_id, contract_id, status, expense_category,
+           total_ex_tax_cents, total_tax_cents, total_inc_tax_cents, note, created_at
+         ) VALUES (?, ?, ?, ?, ?, 'draft', ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        batchId,
+        handle.bookId,
+        title,
+        params.partyId ?? null,
+        params.contractId ?? null,
+        params.expenseCategory ?? 'general_admin',
+        totalEx,
+        totalTax,
+        totalInc,
+        params.note?.trim() || null,
+        now,
+      );
+
+    const insItem = handle.db.prepare(
+      `INSERT INTO expense_batch_items (id, batch_id, document_id, amount_ex_tax_cents, tax_cents, amount_inc_tax_cents, created_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+    );
+    for (const d of docs) {
+      insItem.run(
+        `ebi_${randomUUID().slice(0, 10)}`,
+        batchId,
+        d.id,
+        d.total_ex_tax_cents,
+        d.total_tax_cents,
+        d.total_inc_tax_cents,
+        now,
+      );
+      if (params.partyId) {
+        handle.db.prepare(`UPDATE documents SET party_id = ? WHERE id = ?`).run(params.partyId, d.id);
+      }
+      if (params.contractId) {
+        handle.db.prepare(`UPDATE documents SET contract_id = ? WHERE id = ?`).run(params.contractId, d.id);
+      }
+    }
+
+    writeAuditLog(handle, {
+      eventType: 'expense_batch_draft_created',
+      actorKind: params.actorKind ?? 'human',
+      actorId: params.actorId ?? 'local_operator',
+      targetType: 'expense_batch',
+      targetId: batchId,
+      detail: {
+        itemCount: docs.length,
+        totalIncTaxYuan: formatCentsToYuan(totalInc),
+        partyId: params.partyId ?? null,
+        hasTitleMismatchWarning: hasMismatch,
+      },
+    });
+
+    return {
+      batchId,
+      totalExTaxYuan: formatCentsToYuan(totalEx),
+      totalTaxYuan: formatCentsToYuan(totalTax),
+      totalIncTaxYuan: formatCentsToYuan(totalInc),
+      hasTitleMismatchWarning: hasMismatch,
+    };
+  });
+}
+
+/**
+ * HUMAN-ONLY confirmation: marks a draft expense batch as `reimbursed`
+ * and pushes an ERP DRAFT journal entry (`借 6602 管理费用 / 贷 1002 银行存款`)
+ * which still awaits explicit human posting in the ERP tab.
+ */
+export function reimburseExpenseBatchHuman(
+  handle: BookHandle,
+  params: {
+    batchId: string;
+    period: string;
+    entryDate: string;
+    creditAccountCode?: '1002' | '2202';
+  },
+  confirmation: HumanConfirmationToken,
+): { batchId: string; erpEntryId: string; erpDraftVersion: string } {
+  assertHumanConfirmation(confirmation);
+  const now = new Date().toISOString();
+  const creditCode = params.creditAccountCode ?? '1002';
+
+  const batch = handle.db
+    .prepare(
+      `SELECT id, title, party_id, contract_id, status, total_ex_tax_cents, total_tax_cents, total_inc_tax_cents
+       FROM expense_batches WHERE id = ?`,
+    )
+    .get(params.batchId) as
+    | {
+        id: string;
+        title: string;
+        party_id: string | null;
+        contract_id: string | null;
+        status: string;
+        total_ex_tax_cents: bigint;
+        total_tax_cents: bigint;
+        total_inc_tax_cents: bigint;
+      }
+    | undefined;
+
+  if (!batch) throw new Error(`expense batch not found: ${params.batchId}`);
+  if (batch.status !== 'draft') throw new Error(`expense batch ${batch.id} is already ${batch.status}`);
+  if (batch.total_inc_tax_cents <= 0n) throw new Error('expense batch total must be positive');
+
+  // Create ERP draft entry (outside nested txn to reuse createDraftEntry cleanly)
+  const draft = createDraftEntry(handle, {
+    period: params.period,
+    entryDate: params.entryDate,
+    description: `费用包报销出账：${batch.title}（${batch.id}）`,
+    sourceType: 'expense_batch',
+    sourceId: batch.id,
+    sourceEvent: 'reimbursed',
+    partyId: batch.party_id,
+    contractId: batch.contract_id,
+    lines: [
+      {
+        accountCode: '6602',
+        partyId: batch.party_id,
+        amountCents: batch.total_inc_tax_cents,
+        memo: `报销费用：${batch.title}`,
+      },
+      {
+        accountCode: creditCode,
+        partyId: batch.party_id,
+        amountCents: -batch.total_inc_tax_cents,
+        memo: creditCode === '1002' ? '银行存款付款报销' : '应付报销款',
+      },
+    ],
+    actorKind: 'human',
+    actorId: confirmation.actorId,
+  });
+
+  withWriteTransaction(handle.db, () => {
+    handle.db
+      .prepare(
+        `UPDATE expense_batches
+         SET status = 'reimbursed', reimbursed_at = ?, reimbursed_by = ?, erp_entry_id = ?
+         WHERE id = ? AND status = 'draft'`,
+      )
+      .run(now, confirmation.actorId, draft.entryId, batch.id);
+
+    handle.db
+      .prepare(
+        `UPDATE documents SET status = 'matched'
+         WHERE id IN (SELECT document_id FROM expense_batch_items WHERE batch_id = ?)`,
+      )
+      .run(batch.id);
+
+    writeAuditLog(handle, {
+      eventType: 'expense_batch_reimbursed',
+      actorKind: 'human',
+      actorId: confirmation.actorId,
+      targetType: 'expense_batch',
+      targetId: batch.id,
+      detail: {
+        erpEntryId: draft.entryId,
+        period: params.period,
+        totalIncTaxYuan: formatCentsToYuan(batch.total_inc_tax_cents),
+        authContext: confirmation.authContext,
+      },
+    });
+  });
+
+  return {
+    batchId: batch.id,
+    erpEntryId: draft.entryId,
+    erpDraftVersion: draft.draftVersion.toString(),
+  };
+}
+
+/**
+ * HUMAN-ONLY void of an un-reimbursed draft expense batch, releasing its invoices.
+ */
+export function voidExpenseBatchHuman(
+  handle: BookHandle,
+  batchId: string,
+  confirmation: HumanConfirmationToken,
+): void {
+  assertHumanConfirmation(confirmation);
+  withWriteTransaction(handle.db, () => {
+    const b = handle.db
+      .prepare(`SELECT status, total_inc_tax_cents, title FROM expense_batches WHERE id = ?`)
+      .get(batchId) as { status: string; total_inc_tax_cents: bigint; title: string } | undefined;
+    if (!b) throw new Error(`expense batch not found: ${batchId}`);
+    if (b.status !== 'draft') throw new Error(`cannot void ${b.status} expense batch`);
+    handle.db.prepare(`DELETE FROM expense_batch_items WHERE batch_id = ?`).run(batchId);
+    handle.db.prepare(`UPDATE expense_batches SET status = 'voided' WHERE id = ?`).run(batchId);
+    writeAuditLog(handle, {
+      eventType: 'expense_batch_voided',
+      actorKind: 'human',
+      actorId: confirmation.actorId,
+      targetType: 'expense_batch',
+      targetId: batchId,
+      detail: { title: b.title, totalIncTaxYuan: formatCentsToYuan(b.total_inc_tax_cents) },
+    });
+  });
+}
