@@ -34,6 +34,7 @@ import { createCustomer, getCustomerProfitSummary, updateCustomerField } from '.
 import { createContractWithMilestones } from './contracts.js';
 import { createExpenseBatchDraft, ingestXmlUpload, reimburseExpenseBatchHuman } from './expense.js';
 import { generateMonthlyArchive } from './archive.js';
+import { recordInteractionTrace } from './traces.js';
 import { ingestEInvoiceByImportId, registerControlledImport } from './einvoice-xml.js';
 import { ipCheckContractBackgroundIp, legalReviewContract, taxAdviseInvoice } from './agents.js';
 import { exportLocalHandoverPack } from './export.js';
@@ -59,6 +60,7 @@ export interface DemoOutput {
   coverageAfterPosting: ReturnType<typeof ledgerCoverageCheck>;
   archiveId: string;
   archiveFourPropertiesOk: boolean;
+  traceCount: number;
   handoverDir: string;
   handoverCsvCount: number;
   markdownPath: string;
@@ -303,6 +305,60 @@ export async function runOfflineDemo(options?: {
     const customerProfit = getCustomerProfitSummary(book, partyId);
     const coverageAfterPosting = ledgerCoverageCheck(book);
 
+    // Step 6b: Seed 2 synthetic Human-AI Understanding Traces
+    recordInteractionTrace(book, {
+      id: 'trc_demo_001',
+      sourceAgent: 'opc-cfo',
+      userPrompt: '甲企业回款 2 万，之前的云算力 3180 块也算他们项目成本里',
+      aiUnderstanding: '我理解为：把云算力发票 ¥3,180.00 打包归入「合成客户甲企业（测试）」项目成本待你确认，同时登记收到甲企业部分回款 ¥20,000.00 待你确认记账并抵扣一期合同款。',
+      moduleChanges: [
+        {
+          moduleName: '发票池',
+          targetType: 'expense_batch',
+          targetId: batchDraft.batchId,
+          actionLabel: '新建费用包并关联客户',
+          beforeValue: '未归属进项发票',
+          afterValue: '甲企业项目云算力费用包（¥3,180.00）',
+          status: '已写入',
+        },
+        {
+          moduleName: 'ERP',
+          targetType: 'journal_entry',
+          targetId: reimbursed.erpEntryId,
+          actionLabel: '生成公司支出待确认记账单',
+          beforeValue: '无',
+          afterValue: '管理费用/银行存款 ¥3,180.00',
+          status: '待老板确认',
+        },
+        {
+          moduleName: 'ERP',
+          targetType: 'journal_entry',
+          targetId: cashDraft.entryId,
+          actionLabel: '生成收款待确认记账单',
+          beforeValue: '已收款 ¥0.00',
+          afterValue: '已收款 ¥20,000.00',
+          status: '待老板确认',
+        },
+      ],
+    });
+    recordInteractionTrace(book, {
+      id: 'trc_demo_002',
+      sourceAgent: 'opc-clo',
+      userPrompt: '帮我扫一下甲企业这份软件咨询合同有没有坑，尤其是源码归属',
+      aiUnderstanding: '我理解为：只对合同原文做风险定位提醒（绝不自动改原文、不打绿灯），重点检查模糊验收、高额违约金、排他条款以及通用底层框架（背景 IP）被买断风险。',
+      moduleChanges: [
+        {
+          moduleName: '合同',
+          targetType: 'contract',
+          targetId: contractId,
+          actionLabel: '标记法务与知产原文风险',
+          beforeValue: '未自查',
+          afterValue: `发现 ${legal.findings.length + ip.findings.length} 处风险提示（含背景 IP 买断预警）`,
+          status: '已写入',
+        },
+      ],
+    });
+
     // Step 7: Monthly single-set-ready archive bundle & four-properties report
     const archive = generateMonthlyArchive(book, '2026-02', { createdBy: 'demo_owner' });
 
@@ -340,6 +396,7 @@ export async function runOfflineDemo(options?: {
         archive.report.integrity.ok &&
         archive.report.usability.ok &&
         archive.report.security.ok,
+      traceCount: 2,
       handoverDir: pack.exportDir,
       handoverCsvCount: pack.csvFiles.length,
       markdownPath: pack.markdownPath,

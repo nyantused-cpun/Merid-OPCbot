@@ -55,6 +55,8 @@ describe('Offline 3-minute demo closed loop & SQLite backup/restore drill', () =
 
       // Single-set-ready monthly archive bundle passes all four properties
       assert.equal(res.archiveFourPropertiesOk, true);
+      // Human-AI understanding traces seeded
+      assert.equal(res.traceCount, 2);
 
       // SQLite online backup + originals restore verified
       assert.equal(res.backupIntegrityCheck, 'ok');

@@ -282,7 +282,7 @@ tbody tr.clickable:hover{background:var(--fill-subtle)}
 }
 .scrim.open{display:flex}
 .drawer{
-  width:min(540px,95vw);margin:10px;border-radius:var(--r-lg);
+  width:min(680px,95vw);margin:10px;border-radius:var(--r-lg);
   background:var(--raised);box-shadow:var(--shadow-raised);
   display:flex;flex-direction:column;overflow:hidden;
 }
@@ -350,10 +350,13 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
       <span class="brand-name">Merid-OPCbot</span>
       <span class="brand-sub" id="companySub">正在加载本地账套…</span>
     </div>
-    <button type="button" class="status-pill" id="liveStatus" title="点击跳转到待老板确认清单">
-      <span class="dot" id="liveDot"></span>
-      <span id="liveText">本地直连 127.0.0.1</span>
-    </button>
+    <div style="display:flex;align-items:center;gap:8px;margin-bottom:10px;flex-wrap:wrap">
+      <button type="button" class="btn btn-sm" id="btnOpenTraces">AI 理解轨迹 <span class="badge" id="traceCountBadge" style="margin-left:2px">0</span></button>
+      <button type="button" class="status-pill" id="liveStatus" style="margin-bottom:0" title="点击跳转到待老板确认清单">
+        <span class="dot" id="liveDot"></span>
+        <span id="liveText">本地直连 127.0.0.1</span>
+      </button>
+    </div>
   </div>
   <nav class="tabs" role="tablist" aria-label="核心活表">
     <button class="tab active" data-tab="crm" role="tab" aria-selected="true">
@@ -734,6 +737,54 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
       + '</div></details>';
   }
 
+  function traceHintHtml(targetId) {
+    const tr = state.bootstrap && state.bootstrap.traceByTargetId && state.bootstrap.traceByTargetId[targetId];
+    if (!tr) return '';
+    return '<details class="pro-details">'
+      + '<summary>当初我怎么跟 AI 说的（理解轨迹 · ' + esc(tr.sourceAgent) + '）</summary>'
+      + '<div class="pro-details-body">'
+      + '<div><strong>我的原话：</strong>' + esc(tr.userPrompt) + '</div>'
+      + '<div><strong>AI 的理解：</strong>' + esc(tr.aiUnderstanding) + '</div>'
+      + '</div></details>';
+  }
+
+  function openTracesDrawer() {
+    const traces = (state.bootstrap && state.bootstrap.traces) || [];
+    const headerBar = '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">'
+      + '<span class="meta">仅本机存储、零外发；共 ' + traces.length + ' 条理解轨迹</span>'
+      + '<div style="display:flex;gap:8px">'
+      + '<a class="btn btn-sm" href="/api/export/traces/csv" download="ai_understanding_traces.csv">导出 Excel CSV</a>'
+      + '<a class="btn btn-primary btn-sm" href="/api/export/traces/markdown" download="ai_understanding_traces.md">导出 Markdown (.md)</a>'
+      + '</div></div>';
+    const cards = traces.map((t) => {
+      const chRows = (t.moduleChanges || []).map((c) => {
+        const stCls = c.status === '已写入' ? 'badge badge-ok' : 'badge badge-warn';
+        return '<tr>'
+          + '<td><span class="badge">' + esc(c.moduleName) + '</span></td>'
+          + '<td>' + esc(c.actionLabel) + '<div class="meta mono">' + esc(c.targetId) + '</div></td>'
+          + '<td class="meta">' + esc(c.beforeValue || '—') + ' → ' + esc(c.afterValue || '—') + '</td>'
+          + '<td><span class="' + stCls + '">' + esc(c.status) + '</span></td>'
+          + '</tr>';
+      }).join('');
+      return '<div class="bill-card" style="gap:10px">'
+        + '<div style="display:flex;justify-content:space-between;align-items:center;gap:8px">'
+        + '<span class="badge">' + esc(t.sourceAgent) + '</span>'
+        + '<span class="meta tnum">' + esc(t.createdAt.slice(0, 16).replace('T', ' ')) + '</span>'
+        + '</div>'
+        + '<div style="background:rgba(255,255,255,0.75);border-radius:8px;padding:10px 12px;font-size:13px">'
+        + '<div class="meta" style="margin-bottom:2px;font-weight:600">我的原话</div>'
+        + '<div>“' + esc(t.userPrompt) + '”</div>'
+        + '</div>'
+        + '<div style="font-size:13px;line-height:20px">'
+        + '<span class="meta" style="font-weight:600">AI 的理解：</span>' + esc(t.aiUnderstanding)
+        + '</div>'
+        + (chRows ? '<div class="table-wrap"><table><thead><tr><th>模块</th><th>改动</th><th>改前 → 改后</th><th>状态</th></tr></thead><tbody>' + chRows + '</tbody></table></div>' : '<div class="meta">本轮未产生模块改动</div>')
+        + '</div>';
+    }).join('') || '<div class="empty">暂无 AI 理解轨迹，外部 AI 助手每次操作后会在这里自动留痕</div>';
+    openDrawer('AI 理解轨迹对照', headerBar + cards);
+  }
+  document.getElementById('btnOpenTraces').addEventListener('click', openTracesDrawer);
+
   function buildDraftBillCardHtml(d) {
     const tag = d.billKind === 'receipt' ? '<span class="badge badge-ok">收款入账</span>'
       : d.billKind === 'expense' ? '<span class="badge badge-warn">公司支出</span>'
@@ -750,6 +801,7 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
       + '<button class="btn btn-sm" data-void-entry="' + esc(d.entryId) + '" data-ver="' + esc(d.draftVersion) + '" data-headline="' + esc(d.headline) + '">放弃这笔</button>'
       + '<button class="btn btn-primary btn-sm" data-post-entry="' + esc(d.entryId) + '" data-ver="' + esc(d.draftVersion) + '">' + esc(d.actionLabel) + '</button>'
       + '</div></div>'
+      + traceHintHtml(d.entryId)
       + proEntryDetailsHtml(d)
       + '</div>';
   }
@@ -983,6 +1035,7 @@ input[type="checkbox"]{accent-color:var(--accent);width:15px;height:15px;cursor:
     setBadge('badgeContracts', contractRisks);
     setBadge('badgeExpense', expPending);
     setBadge('badgeErp', erpDrafts);
+    document.getElementById('traceCountBadge').textContent = String((data.traces || []).length);
 
     const pendingTotal = renderBossTodoHub(data);
     const pill = document.getElementById('liveStatus');

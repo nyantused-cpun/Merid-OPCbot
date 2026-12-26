@@ -55,6 +55,7 @@ import {
 } from './expense.js';
 import { scanLocalMailFolder } from './mail-intake.js';
 import { generateMonthlyArchive, listArchiveBundles } from './archive.js';
+import { buildTracesCsv, buildTracesMarkdown, listInteractionTraces } from './traces.js';
 import { ipCheckContractBackgroundIp, legalReviewContract } from './agents.js';
 import { buildExcelCompatibleCsv, buildMarkdownSummary } from './export.js';
 import { parseYuanToCents } from './money.js';
@@ -342,6 +343,21 @@ function buildBootstrapPayload(handle: BookHandle) {
   const summary = getFourNumbersSummary(handle);
   const coverage = ledgerCoverageCheck(handle);
   const bossTodo = buildBossTodoPayload(handle, summary);
+  const traces = listInteractionTraces(handle, { limit: 100 });
+  const traceByTargetId: Record<string, { traceId: string; userPrompt: string; aiUnderstanding: string; sourceAgent: string; createdAt: string }> = {};
+  for (const t of traces) {
+    for (const c of t.moduleChanges) {
+      if (!traceByTargetId[c.targetId]) {
+        traceByTargetId[c.targetId] = {
+          traceId: t.id,
+          userPrompt: t.userPrompt,
+          aiUnderstanding: t.aiUnderstanding,
+          sourceAgent: t.sourceAgent,
+          createdAt: t.createdAt,
+        };
+      }
+    }
+  }
 
   return {
     bookId: handle.bookId,
@@ -357,6 +373,8 @@ function buildBootstrapPayload(handle: BookHandle) {
     postedEntries,
     openPeriods,
     archives: listArchiveBundles(handle),
+    traces,
+    traceByTargetId,
   };
 }
 
@@ -498,6 +516,30 @@ export async function startUiServer(options: UiServerOptions): Promise<UiServerH
           'X-Content-Type-Options': 'nosniff',
         });
         res.end(md);
+        return;
+      }
+      if (method === 'GET' && pathname === '/api/traces') {
+        sendJson(res, 200, { traces: listInteractionTraces(handle, { limit: 200 }) });
+        return;
+      }
+      if (method === 'GET' && pathname === '/api/export/traces/markdown') {
+        const md = buildTracesMarkdown(handle);
+        res.writeHead(200, {
+          'Content-Type': 'text/markdown; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="ai_understanding_traces.md"',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(md);
+        return;
+      }
+      if (method === 'GET' && pathname === '/api/export/traces/csv') {
+        const csv = buildTracesCsv(handle);
+        res.writeHead(200, {
+          'Content-Type': 'text/csv; charset=utf-8',
+          'Content-Disposition': 'attachment; filename="ai_understanding_traces.csv"',
+          'X-Content-Type-Options': 'nosniff',
+        });
+        res.end(csv);
         return;
       }
 
