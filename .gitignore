@@ -12,6 +12,7 @@ backups/
 *.db-shm
 .env
 .env.*
+verifier-credentials.json
 *.log
 .DS_Store
 Thumbs.db

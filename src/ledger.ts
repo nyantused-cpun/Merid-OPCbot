@@ -28,18 +28,26 @@ const HUMAN_CONFIRMATION_BRAND: unique symbol = Symbol('HumanConfirmationToken')
 export interface HumanConfirmationToken {
   readonly [HUMAN_CONFIRMATION_BRAND]: true;
   readonly actorId: string;
-  readonly authContext: 'local_cli_tty' | 'local_cli_explicit_confirm' | 'human_test_harness';
+  readonly authContext:
+    | 'local_cli_tty'
+    | 'local_cli_explicit_confirm'
+    | 'local_web_human_confirm'
+    | 'human_test_harness';
   readonly expectedDraftVersion: bigint;
   readonly confirmedAt: string;
 }
 
 /**
  * Constructs a HumanConfirmationToken ONLY for independent human entry points
- * (local CLI confirmation flow or isolated tests). Never export through MCP.
+ * (local CLI confirmation flow, local authenticated web UI, or isolated tests). Never export through MCP.
  */
 export function issueHumanConfirmation(params: {
   actorId: string;
-  authContext: 'local_cli_tty' | 'local_cli_explicit_confirm' | 'human_test_harness';
+  authContext:
+    | 'local_cli_tty'
+    | 'local_cli_explicit_confirm'
+    | 'local_web_human_confirm'
+    | 'human_test_harness';
   expectedDraftVersion: bigint;
 }): HumanConfirmationToken {
   const actorId = params.actorId.trim();
@@ -119,6 +127,29 @@ export function ensureAccountingPeriod(
       )
       .run(period, startDate, endDate);
   });
+}
+
+/**
+ * Ensures the quarterly accounting period (`YYYY-Qn`) covering `isoDate` exists.
+ * Prevents fresh-book first-run foreign-key failures on today's date.
+ */
+export function ensureQuarterPeriodForDate(
+  handle: BookHandle,
+  isoDate: string,
+): { period: string; startDate: string; endDate: string } {
+  const m = /^(\d{4})-(\d{2})-\d{2}$/.exec(isoDate);
+  const now = new Date();
+  const year = m ? Number(m[1]) : now.getFullYear();
+  const month = m ? Number(m[2]) : now.getMonth() + 1;
+  const q = Math.floor((month - 1) / 3) + 1;
+  const startMonth = (q - 1) * 3 + 1;
+  const endMonth = startMonth + 2;
+  const lastDay = new Date(Date.UTC(year, endMonth, 0)).getUTCDate();
+  const period = `${year}-Q${q}`;
+  const startDate = `${year}-${String(startMonth).padStart(2, '0')}-01`;
+  const endDate = `${year}-${String(endMonth).padStart(2, '0')}-${String(lastDay).padStart(2, '0')}`;
+  ensureAccountingPeriod(handle, period, startDate, endDate);
+  return { period, startDate, endDate };
 }
 
 export function upsertCompanyProfile(
@@ -362,12 +393,10 @@ function computeEntryContentHash(input: {
 }
 
 /**
- * Creates a draft journal entry.
- * Idempotent by (source_type, source_id, source_event):
- *   - same key + same content_hash -> returns existing entry (idempotentReplay = true)
- *   - same key + different content_hash -> throws IdempotencyConflictError
+ * Transaction-local core of draft journal entry creation (caller MUST hold `BEGIN IMMEDIATE`).
+ * Reused by single-transaction workflows such as 1-click expense reimburse + post.
  */
-export function createDraftEntry(handle: BookHandle, input: CreateDraftInput): DraftResult {
+export function createDraftEntryInTransaction(handle: BookHandle, input: CreateDraftInput): DraftResult {
   if (!input.sourceType.trim() || !input.sourceId.trim() || !input.sourceEvent.trim()) {
     throw new Error('sourceType, sourceId, and sourceEvent must all be non-empty');
   }
@@ -394,6 +423,36 @@ export function createDraftEntry(handle: BookHandle, input: CreateDraftInput): D
   const documentId = input.documentId ?? null;
   const reversalOfEntryId = input.reversalOfEntryId ?? null;
 
+  // Hard block referencing cancelled/red_flushed invoices on new (non-reversal) journal drafts
+  if (documentId && !reversalOfEntryId) {
+    const docRow = handle.db
+      .prepare(`SELECT invoice_no, COALESCE(verify_state, 'unverified') AS verify_state FROM documents WHERE id = ?`)
+      .get(documentId) as { invoice_no: string | null; verify_state: string } | undefined;
+    if (docRow && (docRow.verify_state === 'cancelled' || docRow.verify_state === 'red_flushed')) {
+      const label = docRow.verify_state === 'cancelled' ? '已作废' : '已红冲';
+      throw new Error(
+        `作废/红冲硬阻断：发票 ${docRow.invoice_no ?? documentId} 已被标记为「${label}」，禁止新建引用该票据的记账草稿`,
+      );
+    }
+  }
+
+  // Validate accounting period & entryDate match BEFORE inserting draft (clear Chinese error!)
+  const periodRow = handle.db
+    .prepare(`SELECT period, start_date, end_date, closed FROM accounting_periods WHERE period = ?`)
+    .get(input.period) as
+    | { period: string; start_date: string; end_date: string; closed: bigint }
+    | undefined;
+  if (periodRow) {
+    if (periodRow.closed === 1n) {
+      throw new Error(`会计期「${input.period}」已封存锁定，无法再新建草稿`);
+    }
+    if (input.entryDate < periodRow.start_date || input.entryDate > periodRow.end_date) {
+      throw new Error(
+        `日期 ${input.entryDate} 不在会计期「${input.period}」（${periodRow.start_date} 至 ${periodRow.end_date}）内`,
+      );
+    }
+  }
+
   const contentHash = computeEntryContentHash({
     period: input.period,
     entryDate: input.entryDate,
@@ -410,102 +469,110 @@ export function createDraftEntry(handle: BookHandle, input: CreateDraftInput): D
     })),
   });
 
-  return withWriteTransaction(handle.db, () => {
-    const existing = handle.db
-      .prepare(
-        `SELECT id, status, draft_version, content_hash
-         FROM journal_entries
-         WHERE source_type = ? AND source_id = ? AND source_event = ?`,
-      )
-      .get(input.sourceType, input.sourceId, input.sourceEvent) as
-      | { id: string; status: 'draft' | 'posted'; draft_version: bigint; content_hash: string }
-      | undefined;
+  const existing = handle.db
+    .prepare(
+      `SELECT id, status, draft_version, content_hash
+       FROM journal_entries
+       WHERE source_type = ? AND source_id = ? AND source_event = ?`,
+    )
+    .get(input.sourceType, input.sourceId, input.sourceEvent) as
+    | { id: string; status: 'draft' | 'posted'; draft_version: bigint; content_hash: string }
+    | undefined;
 
-    if (existing) {
-      if (existing.content_hash !== contentHash) {
-        throw new IdempotencyConflictError(
-          `idempotency conflict for (${input.sourceType}, ${input.sourceId}, ${input.sourceEvent}): same source key with different payload; manual review required`,
-        );
-      }
-      const lines = handle.db
-        .prepare(`SELECT id FROM journal_lines WHERE entry_id = ? ORDER BY line_no`)
-        .all(existing.id) as Array<{ id: string }>;
-      return {
-        entryId: existing.id,
-        status: existing.status,
-        draftVersion: existing.draft_version,
-        lineIds: lines.map((r) => r.id),
-        idempotentReplay: true,
-      };
+  if (existing) {
+    if (existing.content_hash !== contentHash) {
+      throw new IdempotencyConflictError(
+        `idempotency conflict for (${input.sourceType}, ${input.sourceId}, ${input.sourceEvent}): same source key with different payload; manual review required`,
+      );
     }
-
-    const entryId = `je_${randomUUID().slice(0, 12)}`;
-    const now = new Date().toISOString();
-    handle.db
-      .prepare(
-        `INSERT INTO journal_entries (
-           id, book_id, period, entry_date, description, status, draft_version, content_hash,
-           source_type, source_id, source_event, party_id, contract_id, milestone_id, document_id,
-           currency, reversal_of_entry_id, reversal_reason, created_at
-         ) VALUES (?, ?, ?, ?, ?, 'draft', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-      )
-      .run(
-        entryId,
-        handle.bookId,
-        input.period,
-        input.entryDate,
-        input.description,
-        contentHash,
-        input.sourceType,
-        input.sourceId,
-        input.sourceEvent,
-        partyId,
-        contractId,
-        milestoneId,
-        documentId,
-        currency,
-        reversalOfEntryId,
-        input.reversalReason ?? null,
-        now,
-      );
-
-    const insertLine = handle.db.prepare(
-      `INSERT INTO journal_lines (id, entry_id, line_no, account_code, party_id, currency, amount_cents, memo)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    const lineIds: string[] = [];
-    input.lines.forEach((l, idx) => {
-      const lineId = `jl_${randomUUID().slice(0, 12)}`;
-      insertLine.run(
-        lineId,
-        entryId,
-        idx + 1,
-        l.accountCode,
-        l.partyId ?? partyId,
-        currency,
-        l.amountCents,
-        l.memo ?? null,
-      );
-      lineIds.push(lineId);
-    });
-
-    writeAuditLog(handle, {
-      eventType: 'journal_draft_created',
-      actorKind: input.actorKind ?? 'system',
-      actorId: input.actorId ?? 'system',
-      targetType: 'journal_entry',
-      targetId: entryId,
-      detail: { period: input.period, sourceType: input.sourceType, sourceEvent: input.sourceEvent },
-    });
-
+    const lines = handle.db
+      .prepare(`SELECT id FROM journal_lines WHERE entry_id = ? ORDER BY line_no`)
+      .all(existing.id) as Array<{ id: string }>;
     return {
-      entryId,
-      status: 'draft',
-      draftVersion: 1n,
-      lineIds,
-      idempotentReplay: false,
+      entryId: existing.id,
+      status: existing.status,
+      draftVersion: existing.draft_version,
+      lineIds: lines.map((r) => r.id),
+      idempotentReplay: true,
     };
+  }
+
+  const entryId = `je_${randomUUID().slice(0, 12)}`;
+  const now = new Date().toISOString();
+  handle.db
+    .prepare(
+      `INSERT INTO journal_entries (
+         id, book_id, period, entry_date, description, status, draft_version, content_hash,
+         source_type, source_id, source_event, party_id, contract_id, milestone_id, document_id,
+         currency, reversal_of_entry_id, reversal_reason, created_at
+       ) VALUES (?, ?, ?, ?, ?, 'draft', 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    )
+    .run(
+      entryId,
+      handle.bookId,
+      input.period,
+      input.entryDate,
+      input.description,
+      contentHash,
+      input.sourceType,
+      input.sourceId,
+      input.sourceEvent,
+      partyId,
+      contractId,
+      milestoneId,
+      documentId,
+      currency,
+      reversalOfEntryId,
+      input.reversalReason ?? null,
+      now,
+    );
+
+  const insertLine = handle.db.prepare(
+    `INSERT INTO journal_lines (id, entry_id, line_no, account_code, party_id, currency, amount_cents, memo)
+     VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+  );
+  const lineIds: string[] = [];
+  input.lines.forEach((l, idx) => {
+    const lineId = `jl_${randomUUID().slice(0, 12)}`;
+    insertLine.run(
+      lineId,
+      entryId,
+      idx + 1,
+      l.accountCode,
+      l.partyId ?? partyId,
+      currency,
+      l.amountCents,
+      l.memo ?? null,
+    );
+    lineIds.push(lineId);
   });
+
+  writeAuditLog(handle, {
+    eventType: 'journal_draft_created',
+    actorKind: input.actorKind ?? 'system',
+    actorId: input.actorId ?? 'system',
+    targetType: 'journal_entry',
+    targetId: entryId,
+    detail: { period: input.period, sourceType: input.sourceType, sourceEvent: input.sourceEvent },
+  });
+
+  return {
+    entryId,
+    status: 'draft',
+    draftVersion: 1n,
+    lineIds,
+    idempotentReplay: false,
+  };
+}
+
+/**
+ * Creates a draft journal entry.
+ * Idempotent by (source_type, source_id, source_event):
+ *   - same key + same content_hash -> returns existing entry (idempotentReplay = true)
+ *   - same key + different content_hash -> throws IdempotencyConflictError
+ */
+export function createDraftEntry(handle: BookHandle, input: CreateDraftInput): DraftResult {
+  return withWriteTransaction(handle.db, () => createDraftEntryInTransaction(handle, input));
 }
 
 /**
@@ -659,7 +726,7 @@ export function voidDraftEntryHuman(
   return withWriteTransaction(handle.db, () => {
     const row = handle.db
       .prepare(
-        `SELECT id, status, draft_version, period, source_type, source_id, source_event
+        `SELECT id, status, draft_version, period, description, source_type, source_id, source_event
          FROM journal_entries WHERE id = ?`,
       )
       .get(params.entryId) as
@@ -668,6 +735,7 @@ export function voidDraftEntryHuman(
           status: string;
           draft_version: bigint;
           period: string;
+          description: string;
           source_type: string;
           source_id: string;
           source_event: string;
@@ -686,6 +754,19 @@ export function voidDraftEntryHuman(
       );
     }
 
+    const totalRow = handle.db
+      .prepare(
+        `SELECT COALESCE(SUM(CASE WHEN amount_cents > 0 THEN amount_cents ELSE 0 END), 0) AS debit_sum,
+                COUNT(*) AS line_count
+         FROM journal_lines WHERE entry_id = ?`,
+      )
+      .get(row.id) as { debit_sum: bigint; line_count: bigint };
+
+    // Unbind any unposted draft expense_batches.erp_entry_id reference (including legacy two-step 'reimbursed' batches!)
+    handle.db
+      .prepare(`UPDATE expense_batches SET erp_entry_id = NULL WHERE erp_entry_id = ? AND status IN ('draft', 'reimbursed')`)
+      .run(row.id);
+
     handle.db.prepare(`DELETE FROM journal_lines WHERE entry_id = ?`).run(row.id);
     handle.db.prepare(`DELETE FROM journal_entries WHERE id = ? AND status = 'draft'`).run(row.id);
 
@@ -699,6 +780,10 @@ export function voidDraftEntryHuman(
       detail: {
         period: row.period,
         draftVersion: row.draft_version.toString(),
+        description: row.description,
+        totalDebitCents: totalRow.debit_sum.toString(),
+        totalDebitYuan: formatCentsToYuan(totalRow.debit_sum),
+        lineCount: Number(totalRow.line_count),
         releasedSourceTriple,
         reason,
         authContext: confirmation.authContext,
